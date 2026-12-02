@@ -1,0 +1,63 @@
+[project]
+name = "agent-runtime"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Nazar Palamarenko", email = "nazarpalamarenkoo@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "anyio>=4.15.1",
+    "fastapi>=0.152.0",
+    "httpx>=0.28.1",
+    "jsonschema>=4.26.0",
+    "keyring>=25.7.0",
+    "mcp>=2.3.0",
+    "pathspec>=1.1.1",
+    "platformdirs>=4.13.5",
+    "psutil>=7.2.2",
+    "pydantic>=2.14.1",
+    "pydantic-settings>=2.16.1",
+    "pyyaml>=6.0.3",
+    "sse-starlette>=3.5.0",
+    "structlog>=26.1.0",
+    "tenacity>=9.2.1",
+    "typer>=0.27.3",
+    "uvicorn>=0.54.0",
+]
+
+[project.optional-dependencies]
+web = ["playwright>=1.49.0"]
+
+[project.scripts]
+agentctl = "agent_runtime.cli.main:main"
+agent-runtime = "agent_runtime.cli.main:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170.5",
+    "mypy>=2.4.0",
+    "pytest>=9.1.1",
+    "pytest-asyncio>=1.4.0",
+    "pytest-timeout>=2.4.0",
+    "respx>=0.23.1",
+    "ruff>=0.17.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "src"]
+strict_markers = true
+strict_config = true
+filterwarnings = [
+    "error",
+]
+asyncio_mode = "auto"
+xfail_strict = true
+   

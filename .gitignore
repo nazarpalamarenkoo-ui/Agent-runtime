@@ -1,0 +1,50 @@
+# Secrets, env files, tokens, and local runtime state
+.env
+.env.*
+!.env.example
+*.token
+*.pem
+*.key
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+control.json
+daemon.lock
+mcp_servers.json
+platform_cache.json
+user_settings.json
+keyring_store*.json
+
+# Local workspaces & agent memory
+workspace/
+.agent_memory/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+*.egg-info/
+build/
+dist/
+
+# Frontend & bundled UI build output
+ui/node_modules/
+ui/dist/
+src/agent_runtime/ui_dist/
+
+# Logs & OS/IDE files
+*.log
+.DS_Store 
+Thumbs.db
+.vscode/
+.idea/
+
+ 
