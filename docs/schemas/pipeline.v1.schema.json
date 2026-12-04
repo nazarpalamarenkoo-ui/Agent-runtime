@@ -1,0 +1,1521 @@
+{
+  "$defs": {
+    "AgentInstanceSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_tools": {
+          "default": [],
+          "description": "Tuple of explicitly permitted tools and operations (default-deny).",
+          "items": {
+            "$ref": "#/$defs/AllowedTool"
+          },
+          "title": "Allowed Tools",
+          "type": "array"
+        },
+        "fallback_llm_profiles": {
+          "default": [],
+          "description": "Optional fallback LLM profile IDs used automatically on 429 rate-limit, 503 unavailable, or timeout.",
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+            "type": "string"
+          },
+          "title": "Fallback Llm Profiles",
+          "type": "array"
+        },
+        "id": {
+          "description": "Unique agent instance identifier within the pipeline.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "knowledge": {
+          "$ref": "#/$defs/KnowledgeConfig",
+          "description": "Knowledge base interaction settings."
+        },
+        "llm_profile": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Specific LLM profile identifier. If None, inherits the pipeline default profile.",
+          "title": "Llm Profile"
+        },
+        "profile": {
+          "description": "Base system role profile identifier from the ConfigBundle.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Profile",
+          "type": "string"
+        },
+        "role_instructions": {
+          "default": "",
+          "description": "Detailed domain role instructions written by pipeline author.",
+          "maxLength": 10000,
+          "title": "Role Instructions",
+          "type": "string"
+        },
+        "skills": {
+          "default": [],
+          "description": "Tuple of skill identifiers assigned to the agent. Defaults to empty.",
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+            "type": "string"
+          },
+          "title": "Skills",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "profile"
+      ],
+      "title": "AgentInstanceSpec",
+      "type": "object"
+    },
+    "AgentNode": {
+      "additionalProperties": false,
+      "properties": {
+        "agent_id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Agent Id",
+          "type": "string"
+        },
+        "config": {
+          "$ref": "#/$defs/AgentNodeConfig"
+        },
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "$ref": "#/$defs/SchemaRef"
+        },
+        "retry": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetryPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "agent",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "agent_id",
+        "output_schema"
+      ],
+      "title": "AgentNode",
+      "type": "object"
+    },
+    "AgentNodeConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_ask_human": {
+          "default": false,
+          "description": "If True, exposes built-in 'runtime__ask_human' tool so the agent can ask the operator questions.",
+          "title": "Allow Ask Human",
+          "type": "boolean"
+        },
+        "allow_skill_learning": {
+          "default": false,
+          "description": "If True, exposes built-in 'memory__save_skill' tool so the agent can record reusable project skills/lessons.",
+          "title": "Allow Skill Learning",
+          "type": "boolean"
+        },
+        "allow_spawn_subagents": {
+          "default": false,
+          "description": "If True, exposes built-in 'runtime__spawn_subagents' tool to dynamically spawn sub-agents via HITL approval.",
+          "title": "Allow Spawn Subagents",
+          "type": "boolean"
+        },
+        "approval_mode": {
+          "$ref": "#/$defs/ApprovalPolicyMode",
+          "default": "destructive_only",
+          "description": "Human approval policy: 'strict' (write+destructive), 'destructive_only', or 'autonomous'."
+        },
+        "is_planner": {
+          "default": false,
+          "description": "Marks this agent as the Principal/Planner node responsible for routing user feedback to target nodes.",
+          "title": "Is Planner",
+          "type": "boolean"
+        },
+        "max_iterations": {
+          "default": 30,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Max Iterations",
+          "type": "integer"
+        },
+        "max_observation_bytes": {
+          "default": 65536,
+          "minimum": 256,
+          "title": "Max Observation Bytes",
+          "type": "integer"
+        },
+        "max_tool_calls": {
+          "default": 60,
+          "maximum": 200,
+          "minimum": 1,
+          "title": "Max Tool Calls",
+          "type": "integer"
+        },
+        "max_total_tokens": {
+          "default": 500000,
+          "minimum": 1,
+          "title": "Max Total Tokens",
+          "type": "integer"
+        },
+        "task_instructions": {
+          "default": "",
+          "description": "Trusted instructions describing what the agent should accomplish.",
+          "maxLength": 10000,
+          "title": "Task Instructions",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 300.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 3600.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "tool_timeout_seconds": {
+          "default": 30.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 300.0,
+          "title": "Tool Timeout Seconds",
+          "type": "number"
+        }
+      },
+      "title": "AgentNodeConfig",
+      "type": "object"
+    },
+    "AllowedTool": {
+      "additionalProperties": false,
+      "properties": {
+        "operations": {
+          "description": "Tuple of explicitly allowed operations (at least one required).",
+          "items": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z0-9_][a-zA-Z0-9_./-]*$",
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Operations",
+          "type": "array"
+        },
+        "tool": {
+          "description": "MCP recipe / tool identifier.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Tool",
+          "type": "string"
+        }
+      },
+      "required": [
+        "tool",
+        "operations"
+      ],
+      "title": "AllowedTool",
+      "type": "object"
+    },
+    "ApprovalPolicyMode": {
+      "enum": [
+        "strict",
+        "destructive_only",
+        "autonomous"
+      ],
+      "title": "ApprovalPolicyMode",
+      "type": "string"
+    },
+    "BackEdgeAction": {
+      "enum": [
+        "fail",
+        "fallback",
+        "escalate"
+      ],
+      "title": "BackEdgeAction",
+      "type": "string"
+    },
+    "BackEdgePolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "fallback_node": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Fallback Node"
+        },
+        "max_traversals": {
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Max Traversals",
+          "type": "integer"
+        },
+        "on_exhausted": {
+          "$ref": "#/$defs/BackEdgeAction",
+          "default": "fail"
+        }
+      },
+      "required": [
+        "max_traversals"
+      ],
+      "title": "BackEdgePolicy",
+      "type": "object"
+    },
+    "CodeNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "language": {
+          "default": "python",
+          "enum": [
+            "python",
+            "node"
+          ],
+          "title": "Language",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "script": {
+          "maxLength": 50000,
+          "minLength": 1,
+          "title": "Script",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 60.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 300.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "type": {
+          "const": "code",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "script"
+      ],
+      "title": "CodeNode",
+      "type": "object"
+    },
+    "ConditionNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "condition",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "ConditionNode",
+      "type": "object"
+    },
+    "EdgeSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "back_edge": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackEdgePolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "condition": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Predicate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "from": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "From",
+          "type": "string"
+        },
+        "input_mapping": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/InputMapping"
+          },
+          "title": "Input Mapping",
+          "type": "array"
+        },
+        "is_default": {
+          "default": false,
+          "title": "Is Default",
+          "type": "boolean"
+        },
+        "to": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "to"
+      ],
+      "title": "EdgeSpec",
+      "type": "object"
+    },
+    "ForEachNode": {
+      "additionalProperties": false,
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "title": "Arguments",
+          "type": "object"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Headers",
+          "type": "object"
+        },
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "items_field": {
+          "default": "items",
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Items Field",
+          "type": "string"
+        },
+        "language": {
+          "default": "python",
+          "enum": [
+            "python",
+            "node"
+          ],
+          "title": "Language",
+          "type": "string"
+        },
+        "max_concurrency": {
+          "default": 4,
+          "maximum": 16,
+          "minimum": 1,
+          "title": "Max Concurrency",
+          "type": "integer"
+        },
+        "method": {
+          "default": "POST",
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "mode": {
+          "default": "code",
+          "enum": [
+            "code",
+            "http",
+            "mcp_call"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "operation": {
+          "default": "",
+          "maxLength": 128,
+          "title": "Operation",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "script": {
+          "default": "",
+          "maxLength": 50000,
+          "title": "Script",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 60.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 300.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tool"
+        },
+        "type": {
+          "const": "for_each",
+          "title": "Type",
+          "type": "string"
+        },
+        "url": {
+          "default": "",
+          "maxLength": 2048,
+          "title": "Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "ForEachNode",
+      "type": "object"
+    },
+    "HttpNode": {
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "$ref": "#/$defs/JsonValue",
+          "default": null
+        },
+        "credentials_ref": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credentials Ref"
+        },
+        "fail_on_error_status": {
+          "default": true,
+          "title": "Fail On Error Status",
+          "type": "boolean"
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Headers",
+          "type": "object"
+        },
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "method": {
+          "default": "GET",
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "PATCH",
+            "DELETE"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "query_params": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Query Params",
+          "type": "object"
+        },
+        "timeout_seconds": {
+          "default": 30.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 300.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "type": {
+          "const": "http",
+          "title": "Type",
+          "type": "string"
+        },
+        "url": {
+          "maxLength": 2048,
+          "minLength": 1,
+          "title": "Url",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "url"
+      ],
+      "title": "HttpNode",
+      "type": "object"
+    },
+    "HumanGateNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "prompt": {
+          "default": "Review upstream output and approve to continue.",
+          "maxLength": 4000,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "require_feedback": {
+          "default": false,
+          "title": "Require Feedback",
+          "type": "boolean"
+        },
+        "type": {
+          "const": "human_gate",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "HumanGateNode",
+      "type": "object"
+    },
+    "InputMapping": {
+      "additionalProperties": false,
+      "properties": {
+        "from": {
+          "description": "Data reference string (e.g., 'run.input.field', 'nodes.task.output.res', 'artifact:art_1')",
+          "type": "string"
+        },
+        "to": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z_][a-zA-Z0-9_]*$",
+          "title": "To",
+          "type": "string"
+        }
+      },
+      "required": [
+        "to",
+        "from"
+      ],
+      "title": "InputMapping",
+      "type": "object"
+    },
+    "InputNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "input",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "InputNode",
+      "type": "object"
+    },
+    "JsonValue": {},
+    "KnowledgeConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/KnowledgeMode",
+          "default": "auto",
+          "description": "Knowledge base access mode: 'auto', 'required', or 'off'."
+        }
+      },
+      "title": "KnowledgeConfig",
+      "type": "object"
+    },
+    "KnowledgeMode": {
+      "enum": [
+        "auto",
+        "required",
+        "off"
+      ],
+      "title": "KnowledgeMode",
+      "type": "string"
+    },
+    "KnowledgeSearchNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "$ref": "#/$defs/SchemaRef"
+        },
+        "type": {
+          "const": "knowledge_search",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "output_schema"
+      ],
+      "title": "KnowledgeSearchNode",
+      "type": "object"
+    },
+    "LLMProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "base_url": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional custom API endpoint URL.",
+          "title": "Base Url"
+        },
+        "bytes_per_token": {
+          "default": 2.5,
+          "description": "Model-specific token calibration ratio (UTF-8 bytes per token).",
+          "exclusiveMinimum": 1.0,
+          "maximum": 10.0,
+          "title": "Bytes Per Token",
+          "type": "number"
+        },
+        "context_window": {
+          "default": 32768,
+          "description": "Total context window limit in tokens for the model.",
+          "minimum": 1024,
+          "title": "Context Window",
+          "type": "integer"
+        },
+        "credentials_ref": {
+          "description": "Keyring/vault entry identifier for credential resolution.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Credentials Ref",
+          "type": "string"
+        },
+        "fallback_profiles": {
+          "default": [],
+          "description": "Ordered fallback LLMProfile IDs to try automatically on 429/503/timeout.",
+          "items": {
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+            "type": "string"
+          },
+          "maxItems": 8,
+          "title": "Fallback Profiles",
+          "type": "array"
+        },
+        "model": {
+          "description": "Provider-specific model identifier without whitespace.",
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^\\S+$",
+          "title": "Model",
+          "type": "string"
+        },
+        "provider": {
+          "description": "LLM provider identifier (e.g., 'openrouter', 'grok', 'openai', 'local_vllm').",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Provider",
+          "type": "string"
+        },
+        "reserved_response_tokens": {
+          "default": 2048,
+          "description": "Tokens reserved exclusively for the model generation/completion.",
+          "minimum": 1,
+          "title": "Reserved Response Tokens",
+          "type": "integer"
+        },
+        "safety_margin_ratio": {
+          "default": 0.1,
+          "description": "Conservative margin fraction to absorb estimation variances.",
+          "maximum": 0.5,
+          "minimum": 0.0,
+          "title": "Safety Margin Ratio",
+          "type": "number"
+        }
+      },
+      "required": [
+        "provider",
+        "model",
+        "credentials_ref"
+      ],
+      "title": "LLMProfile",
+      "type": "object"
+    },
+    "McpCallNode": {
+      "additionalProperties": false,
+      "properties": {
+        "arguments": {
+          "additionalProperties": true,
+          "title": "Arguments",
+          "type": "object"
+        },
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "operation": {
+          "maxLength": 128,
+          "minLength": 1,
+          "title": "Operation",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "timeout_seconds": {
+          "default": 60.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 600.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "tool": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Tool",
+          "type": "string"
+        },
+        "type": {
+          "const": "mcp_call",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "tool",
+        "operation"
+      ],
+      "title": "McpCallNode",
+      "type": "object"
+    },
+    "MergeNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "reducer": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Reducer"
+        },
+        "strategy": {
+          "$ref": "#/$defs/MergeStrategy"
+        },
+        "type": {
+          "const": "merge",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "strategy"
+      ],
+      "title": "MergeNode",
+      "type": "object"
+    },
+    "MergeStrategy": {
+      "enum": [
+        "all",
+        "first_success",
+        "reducer"
+      ],
+      "title": "MergeStrategy",
+      "type": "string"
+    },
+    "ModelInferNode": {
+      "additionalProperties": false,
+      "properties": {
+        "credentials_ref": {
+          "anyOf": [
+            {
+              "maxLength": 64,
+              "minLength": 1,
+              "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Credentials Ref"
+        },
+        "driver": {
+          "default": "custom_http",
+          "maxLength": 64,
+          "minLength": 1,
+          "title": "Driver",
+          "type": "string"
+        },
+        "endpoint": {
+          "anyOf": [
+            {
+              "maxLength": 2048,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Endpoint"
+        },
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "model": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "output_dir": {
+          "default": "assets",
+          "maxLength": 200,
+          "title": "Output Dir",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "params": {
+          "additionalProperties": true,
+          "title": "Params",
+          "type": "object"
+        },
+        "task": {
+          "default": "custom",
+          "enum": [
+            "text",
+            "image_generate",
+            "image_edit",
+            "audio_tts",
+            "audio_stt",
+            "video_generate",
+            "embedding",
+            "custom"
+          ],
+          "title": "Task",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 180.0,
+          "exclusiveMinimum": 0.0,
+          "maximum": 1800.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "type": {
+          "const": "model_infer",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "model"
+      ],
+      "title": "ModelInferNode",
+      "type": "object"
+    },
+    "OutputNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SchemaRef"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "type": {
+          "const": "output",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "OutputNode",
+      "type": "object"
+    },
+    "ParallelNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "type": {
+          "const": "parallel",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type"
+      ],
+      "title": "ParallelNode",
+      "type": "object"
+    },
+    "PipelineMeta": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 200,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "version": {
+          "minimum": 1,
+          "title": "Version",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "version"
+      ],
+      "title": "PipelineMeta",
+      "type": "object"
+    },
+    "Predicate": {
+      "additionalProperties": false,
+      "properties": {
+        "field": {
+          "description": "Data reference string (e.g., 'run.input.field', 'nodes.task.output.res', 'artifact:art_1')",
+          "type": "string"
+        },
+        "op": {
+          "$ref": "#/$defs/PredicateOp"
+        },
+        "value": {
+          "$ref": "#/$defs/JsonValue",
+          "default": null
+        }
+      },
+      "required": [
+        "field",
+        "op"
+      ],
+      "title": "Predicate",
+      "type": "object"
+    },
+    "PredicateOp": {
+      "enum": [
+        "eq",
+        "ne",
+        "gt",
+        "gte",
+        "lt",
+        "lte",
+        "in",
+        "contains",
+        "exists"
+      ],
+      "title": "PredicateOp",
+      "type": "string"
+    },
+    "RetryPolicy": {
+      "additionalProperties": false,
+      "properties": {
+        "backoff_multiplier": {
+          "default": 2.0,
+          "minimum": 1.0,
+          "title": "Backoff Multiplier",
+          "type": "number"
+        },
+        "delay_seconds": {
+          "default": 1.0,
+          "minimum": 0.0,
+          "title": "Delay Seconds",
+          "type": "number"
+        },
+        "max_attempts": {
+          "default": 1,
+          "maximum": 100,
+          "minimum": 1,
+          "title": "Max Attempts",
+          "type": "integer"
+        },
+        "max_delay_seconds": {
+          "default": 60.0,
+          "minimum": 0.0,
+          "title": "Max Delay Seconds",
+          "type": "number"
+        }
+      },
+      "title": "RetryPolicy",
+      "type": "object"
+    },
+    "SchemaRef": {
+      "additionalProperties": false,
+      "properties": {
+        "$ref": {
+          "maxLength": 256,
+          "title": "$Ref",
+          "type": "string"
+        }
+      },
+      "required": [
+        "$ref"
+      ],
+      "title": "SchemaRef",
+      "type": "object"
+    },
+    "ToolNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "$ref": "#/$defs/SchemaRef"
+        },
+        "type": {
+          "const": "tool",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "output_schema"
+      ],
+      "title": "ToolNode",
+      "type": "object"
+    },
+    "ValidatorNode": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "title": "Id",
+          "type": "string"
+        },
+        "output_schema": {
+          "$ref": "#/$defs/SchemaRef"
+        },
+        "type": {
+          "const": "validator",
+          "title": "Type",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "type",
+        "output_schema"
+      ],
+      "title": "ValidatorNode",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "agents": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/AgentInstanceSpec"
+      },
+      "maxItems": 100,
+      "title": "Agents",
+      "type": "array"
+    },
+    "default_llm_profile": {
+      "anyOf": [
+        {
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z][a-zA-Z0-9_-]*$",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Default Llm Profile"
+    },
+    "edges": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/EdgeSpec"
+      },
+      "maxItems": 1000,
+      "title": "Edges",
+      "type": "array"
+    },
+    "interactive_review": {
+      "default": false,
+      "title": "Interactive Review",
+      "type": "boolean"
+    },
+    "llm_profiles": {
+      "maxProperties": 50,
+      "patternProperties": {
+        "^[a-zA-Z][a-zA-Z0-9_-]*$": {
+          "$ref": "#/$defs/LLMProfile"
+        }
+      },
+      "propertyNames": {
+        "maxLength": 64,
+        "minLength": 1
+      },
+      "title": "Llm Profiles",
+      "type": "object"
+    },
+    "nodes": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "agent": "#/$defs/AgentNode",
+            "code": "#/$defs/CodeNode",
+            "condition": "#/$defs/ConditionNode",
+            "for_each": "#/$defs/ForEachNode",
+            "http": "#/$defs/HttpNode",
+            "human_gate": "#/$defs/HumanGateNode",
+            "input": "#/$defs/InputNode",
+            "knowledge_search": "#/$defs/KnowledgeSearchNode",
+            "mcp_call": "#/$defs/McpCallNode",
+            "merge": "#/$defs/MergeNode",
+            "model_infer": "#/$defs/ModelInferNode",
+            "output": "#/$defs/OutputNode",
+            "parallel": "#/$defs/ParallelNode",
+            "tool": "#/$defs/ToolNode",
+            "validator": "#/$defs/ValidatorNode"
+          },
+          "propertyName": "type"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/InputNode"
+          },
+          {
+            "$ref": "#/$defs/AgentNode"
+          },
+          {
+            "$ref": "#/$defs/ConditionNode"
+          },
+          {
+            "$ref": "#/$defs/ParallelNode"
+          },
+          {
+            "$ref": "#/$defs/MergeNode"
+          },
+          {
+            "$ref": "#/$defs/OutputNode"
+          },
+          {
+            "$ref": "#/$defs/ToolNode"
+          },
+          {
+            "$ref": "#/$defs/KnowledgeSearchNode"
+          },
+          {
+            "$ref": "#/$defs/ValidatorNode"
+          },
+          {
+            "$ref": "#/$defs/HttpNode"
+          },
+          {
+            "$ref": "#/$defs/McpCallNode"
+          },
+          {
+            "$ref": "#/$defs/CodeNode"
+          },
+          {
+            "$ref": "#/$defs/HumanGateNode"
+          },
+          {
+            "$ref": "#/$defs/ForEachNode"
+          },
+          {
+            "$ref": "#/$defs/ModelInferNode"
+          }
+        ]
+      },
+      "maxItems": 200,
+      "minItems": 1,
+      "title": "Nodes",
+      "type": "array"
+    },
+    "pipeline": {
+      "$ref": "#/$defs/PipelineMeta"
+    },
+    "schema_version": {
+      "const": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema_version",
+    "pipeline",
+    "nodes"
+  ],
+  "title": "PipelineSpec",
+  "type": "object"
+}
