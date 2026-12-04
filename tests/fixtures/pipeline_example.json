@@ -1,0 +1,67 @@
+{
+  "schema_version": 1,
+  "pipeline": {
+    "id": "backend-review",
+    "name": "Backend Code Review",
+    "version": 1
+  },
+  "llm_profiles": {
+    "default": {
+      "provider": "openrouter",
+      "model": "provider-catalog-model-id",
+      "credentials_ref": "openrouter-main"
+    }
+  },
+  "agents": [
+    {
+      "id": "reviewer",
+      "profile": "backend-developer",
+      "llm_profile": "default",
+      "skills": [
+        "asp-net-core-rest-api-development"
+      ],
+      "allowed_tools": [
+        { "tool": "sql-mcp", "operations": ["query"] }
+      ],
+      "knowledge": {
+        "mode": "auto"
+      }
+    }
+  ],
+  "nodes": [
+    {
+      "id": "input",
+      "type": "input"
+    },
+    {
+      "id": "review",
+      "type": "agent",
+      "agent_id": "reviewer",
+      "output_schema": { "$ref": "schemas/review_result.v1.json" },
+      "config": {
+        "max_iterations": 8,
+        "timeout_seconds": 180
+      }
+    },
+    {
+      "id": "output",
+      "type": "output"
+    }
+  ],
+  "edges": [
+    {
+      "from": "input",
+      "to": "review",
+      "input_mapping": [
+        { "to": "task", "from": "run.input.task" }
+      ]
+    },
+    {
+      "from": "review",
+      "to": "output",
+      "input_mapping": [
+        { "to": "result", "from": "nodes.review.output" }
+      ]
+    }
+  ]
+}
