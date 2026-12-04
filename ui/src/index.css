@@ -1,0 +1,136 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #f7f8fa;
+  --bg-surface: #ffffff;
+  --bg-elevated: #ffffff;
+  --bg-hover: #f1f2f5;
+  --border-subtle: #e4e6ec;
+  --border-strong: #cfd3de;
+  --fg-primary: #111318;
+  --fg-muted: #5a6070;
+  --fg-subtle: #8b91a0;
+  --accent: #5e6ad2;
+  --accent-hover: #4e5bc4;
+  --accent-soft: rgba(94, 106, 210, 0.12);
+  --accent-fg: #ffffff;
+  --dot-color: #d6d9e2;
+  --node-shadow: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 1px rgba(16, 24, 40, 0.03);
+  --node-shadow-selected: 0 0 0 2px var(--accent), 0 4px 14px rgba(94, 106, 210, 0.18);
+}
+
+.dark {
+  --bg-canvas: #0d0e11;
+  --bg-surface: #121318;
+  --bg-elevated: #171920;
+  --bg-hover: #1e212a;
+  --border-subtle: #242731;
+  --border-strong: #323644;
+  --fg-primary: #eceef2;
+  --fg-muted: #989dab;
+  --fg-subtle: #646978;
+  --accent: #5e6ad2;
+  --accent-hover: #6e79df;
+  --accent-soft: rgba(94, 106, 210, 0.18);
+  --accent-fg: #ffffff;
+  --dot-color: #232630;
+  --node-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+  --node-shadow-selected: 0 0 0 1.5px var(--accent), 0 6px 20px rgba(0, 0, 0, 0.5);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+/* Crisp scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--fg-subtle);
+}
+
+/* React Flow overrides — restrained Linear/n8n feel */
+.react-flow__background {
+  background-color: var(--bg-canvas);
+}
+
+.react-flow__controls {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 8px !important;
+  box-shadow: var(--node-shadow) !important;
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background: var(--bg-surface) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+  fill: var(--fg-muted) !important;
+  color: var(--fg-muted) !important;
+  width: 28px !important;
+  height: 28px !important;
+}
+
+.react-flow__controls-button:hover {
+  background: var(--bg-hover) !important;
+  fill: var(--fg-primary) !important;
+  color: var(--fg-primary) !important;
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: none !important;
+}
+
+.react-flow__minimap {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 8px !important;
+  box-shadow: var(--node-shadow) !important;
+}
+
+.react-flow__edge-path {
+  stroke: var(--border-strong);
+  stroke-width: 1.5;
+}
+
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge:hover .react-flow__edge-path {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+.react-flow__handle {
+  width: 9px !important;
+  height: 9px !important;
+  border-radius: 9999px !important;
+  background: var(--bg-surface) !important;
+  border: 1.5px solid var(--border-strong) !important;
+  transition: border-color 120ms ease, background-color 120ms ease, transform 120ms ease;
+}
+
+.react-flow__handle:hover {
+  border-color: var(--accent) !important;
+  background: var(--accent) !important;
+  transform: scale(1.2);
+}
+
+.react-flow__attribution {
+  display: none !important;
+}
