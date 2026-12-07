@@ -119,7 +119,7 @@ async def test_fresh_db_contains_all_tables_and_matches_frozen_0001_schema(tmp_p
 
         user_ver, tables, cols_by_table, triggers = await storage.read(_inspect)
 
-        assert user_ver == 5
+        assert user_ver == 7
         assert EXPECTED_V1_TABLES.issubset(tables)
         for tbl_name, expected_cols in EXPECTED_V1_TABLE_COLUMNS.items():
             assert cols_by_table[tbl_name] == expected_cols

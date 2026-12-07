@@ -41,7 +41,7 @@ def test_migration_v1_to_v2_creates_backup_and_tables(tmp_path: Path):
         migrate(conn, backup_dir=backup_dir)
 
         ver = conn.execute("PRAGMA user_version;").fetchone()[0]
-        assert ver == 5
+        assert ver == 7
         assert (backup_dir / "db_backup_v1.sqlite").exists()
 
         tables = {
