@@ -44,6 +44,7 @@ def build_compacted_history_block(dropped_turns: list[Turn], max_bytes: int = 24
     step_end = dropped_turns[-1].step
     modified_files: list[str] = []
     read_files: list[str] = []
+    read_excerpts: dict[str, str] = {}
     missing_files: list[str] = []
     commands_run: list[str] = []
     recent_errors: list[str] = []
@@ -68,8 +69,15 @@ def build_compacted_history_block(dropped_turns: list[Turn], max_bytes: int = 24
                     if rx and rx.is_error and "FILE_NOT_FOUND" in (rx.content or ""):
                         if p not in missing_files and p not in modified_files:
                             missing_files.append(p)
-                    elif p not in read_files:
-                        read_files.append(p)
+                    elif rx and not rx.is_error:
+                        if p not in read_files:
+                            read_files.append(p)
+                        excerpt = " ".join((rx.content or "").split())
+                        if excerpt:
+                            read_excerpts[p] = (
+                                excerpt if len(excerpt) <= 320
+                                else f"{excerpt[:180]} ...[middle omitted]... {excerpt[-120:]}"
+                            )
             elif any(op in fn for op in ("shell_exec", "run_check", "proc_start")):
                 cmd = str(args.get("command") or "").strip()
                 if cmd:
@@ -85,7 +93,11 @@ def build_compacted_history_block(dropped_turns: list[Turn], max_bytes: int = 24
     if modified_files:
         lines.append("Modified files: " + ", ".join(modified_files[-25:]))
     if read_files:
-        lines.append("Already read (do NOT re-read): " + ", ".join(read_files[-20:]))
+        lines.append("Previously read files: " + ", ".join(read_files[-20:]))
+    if read_excerpts:
+        lines.append("Retained excerpts from prior reads (use these facts; reread a targeted range only if needed):")
+        for path, excerpt in list(read_excerpts.items())[-5:]:
+            lines.append(f"- {path}: {excerpt}")
     if missing_files:
         lines.append("Missing on disk (create directly with fs__write_file): " + ", ".join(missing_files[-20:]))
     if commands_run:

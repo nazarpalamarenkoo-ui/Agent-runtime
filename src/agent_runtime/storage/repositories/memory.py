@@ -1,10 +1,13 @@
 import ast
+from collections.abc import Mapping
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
 import sqlite3
 from typing import Any
+import uuid
 
 from agent_runtime.common.redaction import redact_sensitive_text
 from agent_runtime.context.contracts import EvidenceItem
@@ -32,8 +35,9 @@ class ProjectEpisodeRecord(StrictModel):
     workspace: str
     task_summary: str
     outcome_summary: str
-    artifacts: tuple[str, ...] = ()
     created_at: UtcDatetime
+    outcome_status: str = "succeeded"
+    artifacts: tuple[str, ...] = ()
 
 
 class LearnedSkillRecord(StrictModel):
@@ -62,8 +66,9 @@ def insert_episode(conn: sqlite3.Connection, record: ProjectEpisodeRecord) -> No
     conn.execute(
         """
         INSERT INTO project_episodes (
-            episode_id, run_id, pipeline_id, workspace, task_summary, outcome_summary, artifacts_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            episode_id, run_id, pipeline_id, workspace, task_summary, outcome_summary, artifacts_json, created_at,
+            outcome_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(episode_id) DO NOTHING;
         """,
         (
@@ -75,6 +80,7 @@ def insert_episode(conn: sqlite3.Connection, record: ProjectEpisodeRecord) -> No
             safe_outcome,
             json.dumps(list(record.artifacts), ensure_ascii=False),
             record.created_at.isoformat(),
+            record.outcome_status,
         ),
     )
 
@@ -88,7 +94,7 @@ def list_episodes(
         ws_key = normalize_workspace_key(workspace)
         cursor = conn.execute(
             """
-            SELECT episode_id, run_id, pipeline_id, workspace, task_summary, outcome_summary, artifacts_json, created_at
+            SELECT episode_id, run_id, pipeline_id, workspace, task_summary, outcome_summary, artifacts_json, created_at, outcome_status
             FROM project_episodes
             WHERE workspace = ?
             ORDER BY created_at DESC
@@ -99,7 +105,7 @@ def list_episodes(
     else:
         cursor = conn.execute(
             """
-            SELECT episode_id, run_id, pipeline_id, workspace, task_summary, outcome_summary, artifacts_json, created_at
+            SELECT episode_id, run_id, pipeline_id, workspace, task_summary, outcome_summary, artifacts_json, created_at, outcome_status
             FROM project_episodes
             ORDER BY created_at DESC
             LIMIT ?;
@@ -117,9 +123,151 @@ def list_episodes(
             outcome_summary=r[5],
             artifacts=tuple(json.loads(r[6]) if r[6] else []),
             created_at=r[7],
+            outcome_status=r[8],
         )
         for r in cursor.fetchall()
     ]
+
+
+def select_relevant_episodes(
+    episodes: list[ProjectEpisodeRecord],
+    task_text: str,
+    *,
+    limit: int = 3,
+) -> list[ProjectEpisodeRecord]:
+    """Prefer episodes sharing concrete task terms, with recency as a tie-breaker."""
+    terms = {
+        token.lower()
+        for token in re.findall(r"[a-zA-Z0-9_а-яА-ЯіїєґІЇЄҐ]{3,}", task_text, flags=re.UNICODE)
+    }
+    if not terms:
+        return episodes[:limit]
+
+    scored: list[tuple[int, int, ProjectEpisodeRecord]] = []
+    for index, episode in enumerate(episodes):
+        episode_terms = {
+            token.lower()
+            for token in re.findall(
+                r"[a-zA-Z0-9_а-яА-ЯіїєґІЇЄҐ]{3,}",
+                f"{episode.task_summary} {episode.outcome_summary} {' '.join(episode.artifacts)}",
+                flags=re.UNICODE,
+            )
+        }
+        overlap = len(terms & episode_terms)
+        if overlap:
+            scored.append((overlap, -index, episode))
+
+    if not scored:
+        return []
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [episode for _, _, episode in scored[:limit]]
+
+
+def write_repeated_task_hook_proposals(
+    workspace: Path | str,
+    episodes: list[ProjectEpisodeRecord],
+    *,
+    now: datetime,
+    minimum_repeats: int = 3,
+) -> Path | None:
+    """Write review-only task-hook proposals for repeated successful tasks."""
+    ws_root = Path(workspace).resolve()
+    if not ws_root.is_dir():
+        return None
+
+    stop_words = {
+        "the", "and", "for", "with", "from", "that", "this", "into", "then", "create", "make", "build",
+        "implement", "update", "fix", "project", "please", "task", "app", "code", "using", "use",
+        "щоб", "для", "цей", "ця", "також", "зроби", "створи", "додай", "реалізуй", "проєкт", "проект",
+    }
+    groups: dict[str, list[ProjectEpisodeRecord]] = {}
+    task_tokens: dict[str, tuple[str, ...]] = {}
+    for episode in episodes:
+        if episode.outcome_status != "succeeded":
+            continue
+        try:
+            raw_task = json.loads(episode.task_summary)
+        except Exception:
+            raw_task = episode.task_summary
+        if isinstance(raw_task, Mapping):
+            task_text = " ".join(str(raw_task.get(key, "")) for key in ("task", "prompt", "initial_task", "user_prompt"))
+            if not task_text.strip():
+                task_text = json.dumps(raw_task, ensure_ascii=False)
+        else:
+            task_text = str(raw_task)
+        tokens = tuple(sorted({
+            token.lower()
+            for token in re.findall(r"[\w.-]{4,}", task_text, flags=re.UNICODE)
+            if token.lower() not in stop_words and not token.isdigit()
+        }))
+        if len(tokens) < 2:
+            continue
+        fingerprint = hashlib.sha256(" ".join(tokens).encode("utf-8")).hexdigest()[:12]
+        groups.setdefault(fingerprint, []).append(episode)
+        task_tokens[fingerprint] = tokens
+
+    proposals_path = ws_root / ".agent_memory" / "hook_proposals.json"
+    existing: dict[str, dict[str, Any]] = {}
+    if proposals_path.is_file():
+        try:
+            parsed = json.loads(proposals_path.read_text(encoding="utf-8"))
+            for item in parsed.get("proposals", []):
+                if isinstance(item, dict) and isinstance(item.get("id"), str):
+                    existing[item["id"]] = item
+        except Exception:
+            existing = {}
+
+    for fingerprint, repeats in groups.items():
+        if len(repeats) < minimum_repeats:
+            continue
+        common_artifacts = set(repeats[0].artifacts)
+        for episode in repeats[1:]:
+            common_artifacts.intersection_update(episode.artifacts)
+        artifact_paths = sorted(common_artifacts)[:12]
+        artifact_note = (
+            "Shared successful output paths: " + ", ".join(f"`{path}`" for path in artifact_paths) + ". "
+            if artifact_paths else ""
+        )
+        proposal_id = f"repeat_task_{fingerprint}"
+        previous = existing.get(proposal_id, {})
+        proposal = {
+            "id": proposal_id,
+            "status": previous.get("status", "proposed"),
+            "title": f"Recurring workflow ({len(repeats)} successful runs)",
+            "match_all": list(task_tokens[fingerprint][:5]),
+            "match_any": [],
+            "instructions": (
+                f"This task pattern has completed successfully {len(repeats)} times in this workspace. "
+                f"{artifact_note}Inspect these existing outputs first, reuse the established project conventions, "
+                "and only create or modify files required by the current request."
+            )[:1800],
+            "evidence": {
+                "successful_runs": len(repeats),
+                "run_ids": [episode.run_id for episode in repeats[:10]],
+                "common_artifacts": artifact_paths,
+                "recent_outcomes": [episode.outcome_summary[:400] for episode in repeats[:3]],
+            },
+        }
+        proposal.update({k: v for k, v in previous.items() if k not in proposal})
+        existing[proposal_id] = proposal
+
+    if not existing:
+        return None
+    memory_dir = proposals_path.parent
+    if memory_dir.is_symlink():
+        return None
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    if not memory_dir.resolve().is_relative_to(ws_root):
+        return None
+    payload = {
+        "schema_version": 1,
+        "generated_at": now.isoformat(),
+        "proposals": sorted(existing.values(), key=lambda item: str(item.get("id", "")))[:50],
+    }
+    temp_path = memory_dir / f".hook_proposals.{uuid.uuid4().hex}.tmp"
+    temp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    temp_path.replace(proposals_path)
+    return proposals_path
 
 
 def upsert_skill(
@@ -144,10 +292,9 @@ def upsert_skill(
         INSERT INTO learned_skills (
             skill_id, slug, workspace, profile, title, content, source_run_id, utility_score, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-        ON CONFLICT(slug, workspace) DO UPDATE SET
+        ON CONFLICT(slug, workspace, profile) DO UPDATE SET
             title = excluded.title,
             content = excluded.content,
-            profile = CASE WHEN excluded.profile != '' THEN excluded.profile ELSE learned_skills.profile END,
             utility_score = learned_skills.utility_score + 1,
             updated_at = excluded.updated_at;
         """,
@@ -168,9 +315,9 @@ def upsert_skill(
         """
         SELECT skill_id, slug, workspace, profile, title, content, source_run_id, utility_score, created_at, updated_at
         FROM learned_skills
-        WHERE slug = ? AND workspace = ?;
+        WHERE slug = ? AND workspace = ? AND profile = ?;
         """,
-        (slug, ws_key),
+        (slug, ws_key, profile.strip()),
     )
     row = cursor.fetchone()
     return LearnedSkillRecord(
@@ -196,73 +343,48 @@ def list_skills(
     limit: int = 20,
 ) -> list[LearnedSkillRecord]:
     ws_key = normalize_workspace_key(workspace) if workspace else ""
+    clauses = ["(workspace = '' OR workspace = ?)"] if ws_key else ["workspace = ''"]
+    params: list[Any] = [ws_key] if ws_key else []
+    if profile is not None:
+        clauses.append("(profile = '' OR profile = ?)")
+        params.append(profile)
+    if slugs:
+        placeholders = ",".join("?" for _ in slugs)
+        order = f"CASE WHEN slug IN ({placeholders}) THEN 0 ELSE 1 END, utility_score DESC, updated_at DESC"
+        params.extend(slugs)
+    else:
+        order = "utility_score DESC, updated_at DESC"
+    query_limit = max(limit, 0) + len(slugs)
+    params.append(query_limit)
     cursor = conn.execute(
-        """
-        SELECT skill_id, slug, workspace, profile, title, content, source_run_id, utility_score, created_at, updated_at
-        FROM learned_skills
-        WHERE (workspace = '' OR workspace = ?)
-        ORDER BY utility_score DESC, updated_at DESC
-        LIMIT ?;
-        """,
-        (ws_key, limit),
+        "SELECT skill_id, slug, workspace, profile, title, content, source_run_id, utility_score, created_at, updated_at "
+        f"FROM learned_skills WHERE {' AND '.join(clauses)} ORDER BY {order} LIMIT ?;",
+        params,
     )
-
-    results: list[LearnedSkillRecord] = []
-    slug_set = set(slugs)
-    for r in cursor.fetchall():
-        rec_slug = r[1]
-        rec_prof = r[3]
-        if slug_set and rec_slug in slug_set:
-            results.append(
-                LearnedSkillRecord(
-                    skill_id=r[0],
-                    slug=SpecId(rec_slug),
-                    workspace=r[2],
-                    profile=rec_prof,
-                    title=r[4],
-                    content=r[5],
-                    source_run_id=r[6],
-                    utility_score=r[7],
-                    created_at=r[8],
-                    updated_at=r[9],
-                )
-            )
-            continue
-
-        if profile is None or rec_prof in ("", profile):
-            results.append(
-                LearnedSkillRecord(
-                    skill_id=r[0],
-                    slug=SpecId(rec_slug),
-                    workspace=r[2],
-                    profile=rec_prof,
-                    title=r[4],
-                    content=r[5],
-                    source_run_id=r[6],
-                    utility_score=r[7],
-                    created_at=r[8],
-                    updated_at=r[9],
-                )
-            )
-    return results
+    return [
+        LearnedSkillRecord(
+            skill_id=r[0], slug=SpecId(r[1]), workspace=r[2], profile=r[3], title=r[4], content=r[5],
+            source_run_id=r[6], utility_score=r[7], created_at=r[8], updated_at=r[9],
+        )
+        for r in cursor.fetchall()
+    ]
 
 
 def delete_skill(
     conn: sqlite3.Connection,
     slug: str,
     workspace: Path | str | None = None,
+    profile: str | None = None,
 ) -> bool:
+    clauses = ["slug = ?"]
+    params: list[Any] = [slug]
     if workspace is not None and str(workspace).strip():
-        ws_key = normalize_workspace_key(workspace)
-        cursor = conn.execute(
-            "DELETE FROM learned_skills WHERE slug = ? AND workspace = ?;",
-            (slug, ws_key),
-        )
-    else:
-        cursor = conn.execute(
-            "DELETE FROM learned_skills WHERE slug = ?;",
-            (slug,),
-        )
+        clauses.append("workspace = ?")
+        params.append(normalize_workspace_key(workspace))
+    if profile is not None:
+        clauses.append("profile = ?")
+        params.append(profile)
+    cursor = conn.execute(f"DELETE FROM learned_skills WHERE {' AND '.join(clauses)};", params)
     return cursor.rowcount > 0
 
 
@@ -672,16 +794,18 @@ def build_cached_context_evidence(
     for idx, ep in enumerate(episodes[:3], start=1):
         art_str = f" | Artifacts: {', '.join(ep.artifacts)}" if ep.artifacts else ""
         summary_text = (
-            f"Past Run '{ep.run_id}' (pipeline='{ep.pipeline_id}'): "
+            f"Past Run '{ep.run_id}' (status='{ep.outcome_status}', pipeline='{ep.pipeline_id}'): "
             f"Task={ep.task_summary} | Outcome={ep.outcome_summary}{art_str}"
         )
+        if ep.outcome_status == "failed":
+            summary_text += " | This attempt failed; use its failure detail to avoid repeating the same blocked approach."
         safe_id = f"cached_episode_{idx}"
         items.append(
             EvidenceItem(
                 id=SpecId(safe_id),
                 source="cached_context",
                 content=summary_text,
-                priority=5 - idx,
+                priority=12 - idx,
             )
         )
 
@@ -695,6 +819,7 @@ def load_skill_texts_for_agent(
     agent_profile: str,
     workspace_dir: Path | None = None,
     runtime_home: Path | None = None,
+    include_shared: bool = True,
 ) -> tuple[str, ...]:
     collected: dict[str, str] = {}
 
@@ -729,15 +854,16 @@ def load_skill_texts_for_agent(
             collected[sk.slug] = f"[Skill: {sk.slug} — {sk.title}]\n{sk.content}"
 
     shared_skill_dirs: list[Path] = []
-    if workspace_dir is not None:
+    if include_shared and workspace_dir is not None:
         shared_skill_dirs.append(workspace_dir / ".agent_memory" / "skills")
-    if runtime_home is not None:
+    if include_shared and runtime_home is not None:
         shared_skill_dirs.append(runtime_home / "skills" / "shared")
 
     for s_dir in shared_skill_dirs:
         if not s_dir.is_dir():
             continue
-        for md_file in sorted(s_dir.glob("*.md"))[:10]:
+        shared_files = [p for p in sorted(s_dir.glob("*.md")) if not p.stem.startswith("auto_lesson_")]
+        for md_file in shared_files[:10]:
             slug_name = md_file.stem
             if slug_name in collected:
                 continue

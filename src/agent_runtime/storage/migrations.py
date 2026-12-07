@@ -55,6 +55,8 @@ def migrate(
         (3, "0003_media_artifacts.sql"),
         (4, "0004_harness_checkpoints.sql"),
         (5, "0005_projects_and_chats.sql"),
+        (6, "0006_profile_scoped_skills.sql"),
+        (7, "0007_episode_outcomes.sql"),
     ]
     max_version = migrations[-1][0]
 
