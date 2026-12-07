@@ -126,6 +126,18 @@ def _cmd_daemon(args: argparse.Namespace, client: ControlClient, home: Path) -> 
         return run_daemon_process(runtime_home=home)
 
     if sub == "start":
+        existing = read_control_file(home)
+        if existing is not None and is_daemon_process_alive(existing):
+            print("Daemon is already running; restarting it...", file=sys.stderr)
+            stop_args = argparse.Namespace(
+                daemon_cmd="stop",
+                drain_timeout=float(getattr(args, "drain_timeout", 2.0)),
+                force=False,
+                quiet=True,
+            )
+            stop_code = _cmd_daemon(stop_args, client, home)
+            if stop_code != int(ExitCode.OK):
+                return stop_code
         try:
             info = spawn_daemon_background(runtime_home=home)
             _print_json(info.model_dump(mode="json"))
@@ -199,7 +211,8 @@ def _cmd_daemon(args: argparse.Namespace, client: ControlClient, home: Path) -> 
 
         try:
             res = client.shutdown(drain_timeout=float(args.drain_timeout))
-            _print_json(res)
+            if not getattr(args, "quiet", False):
+                _print_json(res)
         except Exception as exc:
             print(f"WARN: graceful shutdown request failed ({exc}); terminating daemon process tree...", file=sys.stderr)
 
@@ -829,7 +842,7 @@ def _cmd_mcp(args: argparse.Namespace, client: ControlClient, home: Path) -> int
         env_map = _parse_env_pairs(getattr(args, "env", None))
         wd_kind = WorkingDirKind(args.working_dir)
         startup_timeout = float(getattr(args, "startup_timeout", 15.0))
-        tool_timeout = 120.0 if args.slug == "fs" else 30.0
+        tool_timeout = 120.0 if args.slug == "fs" else 270.0 if args.slug == "gmail" else 30.0
         res = _register_mcp_recipe(
             home=home,
             client=client,
@@ -1141,7 +1154,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_daemon = sub.add_parser("daemon", help="Manage daemon lifecycle")
     d_sub = p_daemon.add_subparsers(dest="daemon_cmd", required=True)
-    d_sub.add_parser("start")
+    d_start = d_sub.add_parser("start", help="Start daemon, restarting it first if already running")
+    d_start.add_argument("--drain-timeout", type=float, default=2.0, help="Seconds to drain active runs before stopping an existing daemon")
     d_stop = d_sub.add_parser("stop")
     d_stop.add_argument("--drain-timeout", type=float, default=2.0)
     d_stop.add_argument("--force", action="store_true", help="Force kill daemon if graceful stop times out")

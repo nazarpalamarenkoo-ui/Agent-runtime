@@ -64,6 +64,7 @@ def map_http_error(
     code = map_http_status_to_error_code(status_code)
     msg = f"HTTP {status_code}"
     retry_after: float | None = None
+    details: dict[str, Any] = {}
 
     if headers:
         for k, v in headers.items():
@@ -80,6 +81,10 @@ def map_http_error(
                 err_obj = data["error"]
                 if isinstance(err_obj, dict):
                     err_msg = err_obj.get("message")
+                    failed_generation = err_obj.get("failed_generation")
+                    if isinstance(failed_generation, str) and failed_generation.strip():
+                        details["failed_generation"] = redact_sensitive_text(failed_generation.strip()[:1200])
+                    details["provider_error_type"] = str(err_obj.get("type") or "")[:100]
                     err_code = err_obj.get("code")
                     err_type = err_obj.get("type")
                     msg = f"HTTP {status_code}: {err_msg or err_type or msg}"
@@ -103,7 +108,9 @@ def map_http_error(
 
                     # Groq tool_call validation errors are retryable model output errors, not client bugs
                     if status_code == 400 and (
-                        "tool call validation failed" in msg_lower
+                        "failed to generate json" in msg_lower
+                        or "invalid json generated" in msg_lower
+                        or "tool call validation failed" in msg_lower
                         or "failed to parse tool call arguments" in msg_lower
                         or "tool_use_failed" in msg_lower
                         or "failed to call a function" in msg_lower
@@ -134,7 +141,7 @@ def map_http_error(
             text = response_body if isinstance(response_body, str) else str(response_body)
             msg = f"HTTP {status_code}: {text[:200]}"
 
-    return LLMError(code=code, message=msg, retry_after=retry_after)
+    return LLMError(code=code, message=msg, retry_after=retry_after, details=details or None)
 
 
 def map_transport_error(exc: Exception) -> LLMError:

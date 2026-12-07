@@ -13,6 +13,7 @@ import httpx
 from agent_runtime.common.secrets import Secret
 from agent_runtime.contracts.errors import ErrorCode
 from agent_runtime.llm.contracts import (
+    ChatMessage,
     LLMCapabilities,
     LLMError,
     LLMRequest,
@@ -350,6 +351,27 @@ class OpenAICompatAdapter:
                 return await self._generate_impl(current_req)
             except LLMError as err:
                 msg_low = err.message.lower()
+
+                # Groq can reject a generated tool-call payload with this 400 even
+                # when the request itself is valid. Give the model one concise,
+                # schema-aware repair attempt instead of failing the whole node.
+                if "failed to generate json" in msg_low or "invalid json generated" in msg_low:
+                    if attempt == 1:
+                        correction = ChatMessage(
+                            role="user",
+                            content=(
+                                "[FORMAT RETRY] The previous response was rejected because its generated JSON was invalid. "
+                                "Retry the same next action once. If using a tool, return a valid tool call whose arguments "
+                                "are one JSON object matching the declared tool schema, with every required field and no extra prose. "
+                                "If you cannot call a tool, return valid raw JSON matching the requested output schema."
+                            ),
+                        )
+                        current_req = current_req.model_copy(
+                            update={"messages": (*current_req.messages, correction)}
+                        )
+                        await asyncio.sleep(0.5)
+                        continue
+                    raise
 
                 if (
                     "failed to parse tool call arguments" in msg_low

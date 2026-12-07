@@ -1022,6 +1022,7 @@ def create_control_app(
         build_memory_skills_routes,
         build_projects_and_chats_routes,
     )
+    from agent_runtime.daemon.routes.task_hooks import build_task_hook_routes
 
     routes = [
         Route("/v1/handshake", handle_handshake, methods=["GET"]),
@@ -1053,6 +1054,7 @@ def create_control_app(
         Route("/v1/models/drivers", handle_list_model_drivers, methods=["GET"]),
         Route("/v1/clients/{client_name}/revoke", handle_revoke_client, methods=["POST"]),
         *build_memory_skills_routes(server, parse_json_body=_parse_json_body, error_response=error_response),
+        *build_task_hook_routes(parse_json_body=_parse_json_body, error_response=error_response),
         *build_projects_and_chats_routes(server, parse_json_body=_parse_json_body, error_response=error_response),
     ]
 

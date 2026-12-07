@@ -237,6 +237,28 @@ def create_ui_app(runtime_home: Path, *, ui_dist_dir: Path | None = None) -> Sta
         except Exception as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
+    async def handle_workspace_image(request: Request) -> Response:
+        ws_dir = str(request.query_params.get("workspace") or default_workspace).strip()
+        rel_file = str(request.query_params.get("file") or "").strip()
+        try:
+            ws_root = Path(ws_dir).expanduser().resolve()
+            target = (ws_root / rel_file).resolve()
+            if not target.is_relative_to(ws_root) or not target.is_file():
+                return JSONResponse({"error": "Image not found"}, status_code=404)
+            media_types = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp"}
+            media_type = media_types.get(target.suffix.lower())
+            if media_type is None:
+                return JSONResponse({"error": "Unsupported image type"}, status_code=415)
+            if target.stat().st_size > 12 * 1024 * 1024:
+                return JSONResponse({"error": "Image exceeds 12 MiB"}, status_code=413)
+            return FileResponse(
+                target,
+                media_type=media_type,
+                headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+            )
+        except Exception as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     async def handle_workspace_revert(request: Request) -> Response:
         body = await _read_json(request)
         ws_dir = str(body.get("workspace") or default_workspace).strip()
@@ -267,6 +289,20 @@ def create_ui_app(runtime_home: Path, *, ui_dist_dir: Path | None = None) -> Sta
             return Response(content=out, media_type="application/json", status_code=200)
         return JSONResponse({"error": err or "MCP sync failed"}, status_code=400)
 
+    async def _available_secret_refs() -> set[str]:
+        rc, out, _ = await _run_agentctl(home, ["secrets", "list"])
+        if rc != 0:
+            return set()
+        try:
+            data = json.loads(out or "{}")
+            return {
+                str(item.get("credentials_ref"))
+                for item in data.get("secrets", [])
+                if isinstance(item, dict) and item.get("credentials_ref")
+            }
+        except (TypeError, ValueError):
+            return set()
+
     async def handle_mcp_add(request: Request) -> Response:
         body = await _read_json(request)
         slug = str(body.get("slug") or "").strip()
@@ -289,6 +325,52 @@ def create_ui_app(runtime_home: Path, *, ui_dist_dir: Path | None = None) -> Sta
             cli_args += ["--", *raw_args]
         rc, out, err = await _run_agentctl(home, cli_args)
         return JSONResponse({"ok": rc == 0, "stdout": out, "error": err}, status_code=200 if rc == 0 else 400)
+
+    async def handle_mcp_add_notion(request: Request) -> Response:
+        # The adapter is shipped with this application; use the exact Python
+        # interpreter running the daemon rather than relying on PATH's `python`.
+        # Registering must not require credentials to exist yet: absent secrets
+        # are omitted from the subprocess environment and the adapter reports an
+        # auth-specific error only when a Notion operation is actually invoked.
+        refs = await _available_secret_refs()
+        cli_args = [
+            "mcp", "add", "notion", sys.executable,
+            "--working-dir", "none", "--startup-timeout", "15", "--yes",
+            "--operations", "search:read,get_page:read,create_page:write",
+            "--", "-m", "agent_runtime.tools.notion_mcp_server",
+        ]
+        if "notion_api_token" in refs:
+            cli_args[cli_args.index("--"):cli_args.index("--")] = ["--env", "NOTION_TOKEN=notion_api_token"]
+        rc, out, err = await _run_agentctl(home, cli_args)
+        return JSONResponse({
+            "ok": rc == 0,
+            "stdout": out,
+            "error": err,
+            "credentials_configured": "notion_api_token" in refs,
+        }, status_code=200 if rc == 0 else 400)
+
+    async def handle_mcp_add_gmail(request: Request) -> Response:
+        refs = await _available_secret_refs()
+        cli_args = [
+            "mcp", "add", "gmail", sys.executable,
+            "--working-dir", "none", "--startup-timeout", "15", "--yes",
+            "--operations", "search_emails:read,read_email:read,create_draft:write",
+            "--", "-m", "agent_runtime.tools.gmail_mcp_server",
+        ]
+        gmail_env: list[str] = []
+        if "google_oauth_client_id" in refs:
+            gmail_env += ["--env", "GOOGLE_CLIENT_ID=google_oauth_client_id"]
+        if "google_oauth_client_secret" in refs:
+            gmail_env += ["--env", "GOOGLE_CLIENT_SECRET=google_oauth_client_secret"]
+        cli_args[cli_args.index("--"):cli_args.index("--")] = gmail_env
+        rc, out, err = await _run_agentctl(home, cli_args)
+        configured = {"google_oauth_client_id", "google_oauth_client_secret"}.issubset(refs)
+        return JSONResponse({
+            "ok": rc == 0,
+            "stdout": out,
+            "error": err,
+            "credentials_configured": configured,
+        }, status_code=200 if rc == 0 else 400)
 
     async def handle_mcp_probe(request: Request) -> Response:
         body = await _read_json(request)
@@ -428,11 +510,14 @@ def create_ui_app(runtime_home: Path, *, ui_dist_dir: Path | None = None) -> Sta
         Route("/__ui/pick-workspace", handle_pick_workspace, methods=["POST"]),
         Route("/__ui/fs/dirs", handle_fs_dirs, methods=["POST"]),
         Route("/__ui/workspace/files", handle_workspace_files, methods=["POST"]),
+        Route("/__ui/workspace/image", handle_workspace_image, methods=["GET"]),
         Route("/__ui/workspace/revert", handle_workspace_revert, methods=["POST"]),
         Route("/__ui/daemon/start", handle_daemon_start, methods=["POST"]),
         Route("/__ui/mcp/list", handle_mcp_list, methods=["GET"]),
         Route("/__ui/mcp/sync", handle_mcp_sync, methods=["POST"]),
         Route("/__ui/mcp/add", handle_mcp_add, methods=["POST"]),
+        Route("/__ui/mcp/add-notion", handle_mcp_add_notion, methods=["POST"]),
+        Route("/__ui/mcp/add-gmail", handle_mcp_add_gmail, methods=["POST"]),
         Route("/__ui/mcp/probe", handle_mcp_probe, methods=["POST"]),
         Route("/__ui/mcp/remove", handle_mcp_remove, methods=["POST"]),
         Route("/__ui/mcp/test", handle_mcp_test, methods=["POST"]),

@@ -72,7 +72,11 @@ def build_memory_skills_routes(
             return error_response("internal_error", "Engine not initialized", 500)
         slug = request.path_params["slug"]
         ws = request.query_params.get("workspace")
-        deleted = await eng.remove_skill(slug=slug, workspace=ws)
+        profile = request.query_params.get("profile")
+        if profile is None:
+            deleted = await eng.remove_skill(slug=slug, workspace=ws)
+        else:
+            deleted = await eng.remove_skill(slug=slug, workspace=ws, profile=profile)
         if not deleted:
             return error_response("not_found", f"Skill '{slug}' not found", 404)
         return JSONResponse({"slug": slug, "deleted": True})
