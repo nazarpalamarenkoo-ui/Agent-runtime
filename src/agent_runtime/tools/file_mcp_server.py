@@ -1,15 +1,19 @@
 import ast
 import asyncio
+import csv
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from typing import Any
 import xml.etree.ElementTree as ET
 import zipfile
-import zlib
 
 from mcp.server.mcpserver import MCPServer
 
@@ -37,6 +41,10 @@ RUNTIME_HOME_ENV = "MCP_RUNTIME_HOME"
 MAX_FILE_READ_BYTES = 256 * 1024
 MAX_FILE_WRITE_BYTES = 512 * 1024
 MAX_LIST_DIR_ENTRIES = 500
+MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
+MAX_PDF_TEXT_BYTES = 4 * 1024 * 1024
+MAX_PDF_READ_CHARS = 1_500
+PDF_EXTRACT_TIMEOUT_SECONDS = 20
 _ALLOWED_SANDBOX_BINARIES = frozenset({
     "uv", "python", "python3", "pip", "pytest", "alembic", "ruff", "mypy",
     "node", "npm", "npx", "tsc", "vite", "vitest", "eslint",
@@ -82,7 +90,7 @@ def _check_file_completeness(path: str, content: str) -> tuple[bool, str | None]
 
 @server.tool("grep")
 async def grep(pattern: str, path: str = ".", max_results: int = 40) -> str:
-    """Searches for a text or regex pattern across workspace files without reading whole files into context."""
+    """Searches workspace text and supported PDFs, returning matching lines and PDF page numbers when available."""
     if not pattern or not pattern.strip():
         raise ToolError("INVALID_PATTERN: 'pattern' cannot be empty")
 
@@ -97,6 +105,11 @@ async def grep(pattern: str, path: str = ".", max_results: int = 40) -> str:
     except FileNotFoundError:
         raise ToolError(f"NOT_FOUND: Path '{target_rel}' does not exist")
 
+    # A PDF search returns excerpts that are fed back into the model context.
+    # Keep exact-file PDF searches small even when a caller forgets max_results.
+    if safe_target.is_file() and safe_target.suffix.lower() == ".pdf":
+        limit = min(limit, 5)
+
     try:
         regex = re.compile(pattern, re.IGNORECASE)
     except re.error:
@@ -106,6 +119,8 @@ async def grep(pattern: str, path: str = ".", max_results: int = 40) -> str:
     candidates = [safe_target] if safe_target.is_file() else sorted(safe_target.rglob("*"))
     matches: list[dict[str, Any]] = []
     truncated = False
+    source_text_truncated_files: list[str] = []
+    search_errors: list[dict[str, str]] = []
 
     for item in candidates:
         if not item.is_file():
@@ -117,28 +132,61 @@ async def grep(pattern: str, path: str = ".", max_results: int = 40) -> str:
         denied, _ = is_path_in_denylist(item, runtime_home=runtime_home_path)
         if denied:
             continue
+        rel_item = item.relative_to(root_path).as_posix()
         try:
-            if item.stat().st_size > MAX_FILE_READ_BYTES:
-                continue
-            rel_item = item.relative_to(root_path).as_posix()
-            text = safe_open_read(rel_item, root_path, max_bytes=MAX_FILE_READ_BYTES, runtime_home=runtime_home_path)
-        except Exception:
+            file_size = item.stat().st_size
+            if item.suffix.lower() == ".pdf":
+                if file_size > MAX_DOCUMENT_BYTES:
+                    if len(search_errors) < 20:
+                        search_errors.append({"file": rel_item, "error": f"FILE_TOO_LARGE: exceeds {MAX_DOCUMENT_BYTES} bytes"})
+                    continue
+                text = _extract_pdf_text(item, max_chars=MAX_PDF_TEXT_BYTES)
+                if "[PDF_TEXT_TRUNCATED:" in text:
+                    source_text_truncated_files.append(rel_item)
+            else:
+                if file_size > MAX_FILE_READ_BYTES:
+                    if len(search_errors) < 20:
+                        search_errors.append({"file": rel_item, "error": f"FILE_TOO_LARGE: text search is limited to {MAX_FILE_READ_BYTES} bytes"})
+                    continue
+                text = safe_open_read(rel_item, root_path, max_bytes=MAX_FILE_READ_BYTES, runtime_home=runtime_home_path)
+        except Exception as exc:
+            if len(search_errors) < 20:
+                search_errors.append({
+                    "file": rel_item,
+                    "error": str(redact_sensitive_text(str(exc)))[:400],
+                })
             continue
 
+        current_page: int | None = None
         for line_no, line in enumerate(text.splitlines(), start=1):
+            page_match = re.fullmatch(r"\s*---\s*\[Page\s+(\d+)\]\s*---\s*", line, re.IGNORECASE)
+            if page_match:
+                current_page = int(page_match.group(1))
             if regex.search(line):
-                matches.append({
+                match = {
                     "file": rel_item,
                     "line": line_no,
                     "text": line[:240],
-                })
+                }
+                if current_page is not None:
+                    match["page"] = current_page
+                matches.append(match)
                 if len(matches) >= limit:
                     truncated = True
                     break
         if truncated:
             break
 
-    return json.dumps({"pattern": pattern, "matches": matches, "truncated": truncated}, ensure_ascii=False)
+    return json.dumps(
+        {
+            "pattern": pattern,
+            "matches": matches,
+            "truncated": truncated,
+            "source_text_truncated_files": source_text_truncated_files,
+            "search_errors": search_errors,
+        },
+        ensure_ascii=False,
+    )
 
 
 def _extract_docx_text(file_path: Path) -> str:
@@ -186,51 +234,134 @@ def _extract_xlsx_text(file_path: Path) -> str:
         return "\n".join(lines)
 
 
+def _extract_pptx_text(file_path: Path) -> str:
+    """Extract slide text in presentation order without returning ZIP/XML bytes."""
+    with zipfile.ZipFile(file_path, "r") as zf:
+        slide_names = sorted(
+            (name for name in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)),
+            key=lambda name: int(re.search(r"slide(\d+)", name).group(1)),  # type: ignore[union-attr]
+        )
+        slides: list[str] = []
+        for number, name in enumerate(slide_names, start=1):
+            root = ET.fromstring(zf.read(name))
+            texts = [node.text.strip() for node in root.iter() if node.tag.endswith("}t") and node.text and node.text.strip()]
+            if texts:
+                slides.append(f"--- [Slide {number}] ---\n" + "\n".join(texts))
+        return "\n\n".join(slides)
+
+
+def _extract_csv_text(file_path: Path, delimiter: str = ",") -> str:
+    with file_path.open("r", encoding="utf-8-sig", errors="replace", newline="") as stream:
+        rows = csv.reader(stream, delimiter=delimiter)
+        return "\n".join("\t".join(cell for cell in row) for row in rows)
+
+
 def _extract_pdf_text(file_path: Path, max_chars: int = 60_000) -> str:
+    try:
+        stat = file_path.stat()
+        result = _extract_pdf_document_text(str(file_path.resolve()), stat.st_mtime_ns, stat.st_size)
+    except OSError as exc:
+        raise RuntimeError(f"PDF_READ_ERROR: {exc}") from exc
+    if len(result) > max_chars and "[PDF_TEXT_TRUNCATED:" not in result:
+        return result[:max_chars] + "\n[PDF_TEXT_TRUNCATED: read returned a bounded excerpt]"
+    return result
+
+
+@lru_cache(maxsize=4)
+def _extract_pdf_document_text(file_path_str: str, mtime_ns: int, file_size: int) -> str:
+    """Cache one bounded extraction per unchanged document for the life of the MCP session."""
+    del mtime_ns, file_size  # Included in the cache key to invalidate changed workspace files.
+    file_path = Path(file_path_str)
     for mod_name in ("pypdf", "PyPDF2"):
         try:
             mod = __import__(mod_name)
             reader = mod.PdfReader(str(file_path))
             pages = []
             total = 0
+            truncated = False
             for idx, page in enumerate(reader.pages, start=1):
                 txt = (page.extract_text() or "").strip()
                 if txt:
                     chunk = f"--- [Page {idx}] ---\n{txt}"
                     pages.append(chunk)
                     total += len(chunk)
-                    if total >= max_chars:
+                    if total >= MAX_PDF_TEXT_BYTES:
+                        truncated = idx < len(reader.pages)
                         break
             if pages:
-                return "\n\n".join(pages)[:max_chars]
+                result = "\n\n".join(pages)
+                if truncated or len(result) > MAX_PDF_TEXT_BYTES:
+                    result = result[:MAX_PDF_TEXT_BYTES] + "\n[PDF_TEXT_TRUNCATED: search/read covered a bounded excerpt]"
+                return result
         except Exception:
             pass
 
-    raw = file_path.read_bytes()
-    chunks: list[str] = []
-    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", raw, re.DOTALL):
-        stream_data = m.group(1)
+    pdftotext = shutil.which("pdftotext")
+    if not pdftotext:
+        raise RuntimeError(
+            "PDF_TEXT_EXTRACTION_UNAVAILABLE: install pypdf or Poppler's pdftotext; "
+            "the runtime will not use an unbounded best-effort parser"
+        )
+
+    # Keep Poppler output off the Python heap and stop extraction if a small PDF
+    # expands into an unexpectedly large text stream. A slow or malformed PDF
+    # must not leave an agent blocked for minutes.
+    with tempfile.TemporaryFile(mode="w+b") as stdout_file:
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         try:
-            decompressed = zlib.decompress(stream_data)
-        except Exception:
-            decompressed = stream_data
-        text_part = decompressed.decode("latin1", errors="ignore")
-        if "BT" in text_part and "ET" in text_part:
-            for str_m in re.finditer(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*Tj|\[(.*?)\]\s*TJ", text_part, re.DOTALL):
-                s1, s2 = str_m.group(1), str_m.group(2)
-                if s1:
-                    chunks.append(s1.replace("\\n", "\n").replace("\\(", "(").replace("\\)", ")"))
-                elif s2:
-                    inner = "".join(re.findall(r"\(([^()\\]*(?:\\.[^()\\]*)*)\)", s2))
-                    if inner:
-                        chunks.append(inner)
-    result = " ".join(chunks)
-    return result[:max_chars] if result.strip() else "[PDF contains scanned images or custom font encoding; use a Python script with pypdf/pdfplumber via fs__run_check]"
+            proc = subprocess.Popen(
+                [pdftotext, "-layout", "-enc", "UTF-8", str(file_path), "-"],
+                stdin=subprocess.DEVNULL,
+                stdout=stdout_file,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+                creationflags=creationflags,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"PDF_TEXT_EXTRACTION_UNAVAILABLE: could not start pdftotext: {exc}") from exc
+
+        deadline = time.monotonic() + PDF_EXTRACT_TIMEOUT_SECONDS
+        output_limited = False
+        try:
+            while proc.poll() is None:
+                if stdout_file.tell() > MAX_PDF_TEXT_BYTES:
+                    output_limited = True
+                    proc.kill()
+                    break
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                    raise TimeoutError(
+                        f"PDF_TEXT_EXTRACTION_TIMEOUT: pdftotext exceeded {PDF_EXTRACT_TIMEOUT_SECONDS}s"
+                    )
+                time.sleep(0.05)
+            return_code = proc.wait(timeout=2)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=2)
+
+        if return_code != 0 and not output_limited:
+            raise RuntimeError(f"PDF_TEXT_EXTRACTION_FAILED: pdftotext exited with status {return_code}")
+        stdout_file.seek(0)
+        extracted = stdout_file.read(MAX_PDF_TEXT_BYTES + 1).decode("utf-8", errors="replace")
+
+    page_chunks: list[str] = []
+    for page_number, page_text in enumerate(extracted.split("\f"), start=1):
+        page_text = page_text.strip()
+        if page_text:
+            page_chunks.append(f"--- [Page {page_number}] ---\n{page_text}")
+    result = "\n\n".join(page_chunks)
+    is_truncated = output_limited or len(result) > MAX_PDF_TEXT_BYTES
+    result = result[:MAX_PDF_TEXT_BYTES]
+    if is_truncated:
+        result += "\n[PDF_TEXT_TRUNCATED: search/read covered only a bounded excerpt]"
+    return result if result.strip() else "[PDF contains no extractable text; it may be scanned or image-only]"
 
 
 @server.tool("read")
 async def read(path: str) -> str:
-    """Reads the text content of a file located within the workspace (supports code/text as well as .pdf, .docx, and .xlsx documents!)."""
+    """Reads workspace text and documents. PDF excerpts are capped; use grep for focused page-level searches."""
     root_path, runtime_home_path = _get_roots()
 
     try:
@@ -250,7 +381,7 @@ async def read(path: str) -> str:
 
     ext = safe_path.suffix.lower()
     if ext in (".pdf", ".docx", ".xlsx"):
-        max_doc_bytes = 15 * 1024 * 1024
+        max_doc_bytes = MAX_DOCUMENT_BYTES
         file_size = safe_path.stat().st_size
         if file_size > max_doc_bytes:
             raise ToolError(f"FILE_TOO_LARGE: Document size ({file_size}B) exceeds 15MB limit")
@@ -259,7 +390,10 @@ async def read(path: str) -> str:
                 return _extract_docx_text(safe_path)[:60_000]
             if ext == ".xlsx":
                 return _extract_xlsx_text(safe_path)[:60_000]
-            return _extract_pdf_text(safe_path, max_chars=60_000)
+            excerpt = _extract_pdf_text(safe_path, max_chars=MAX_PDF_READ_CHARS)
+            if "[PDF_TEXT_TRUNCATED:" in excerpt:
+                excerpt += "\n[PDF_READ_HINT: this is only a short preview; use fs.grep on this exact path with a focused pattern and max_results <= 5 to search the rest.]"
+            return excerpt
         except Exception as exc:
             raise ToolError(f"DOCUMENT_PARSE_ERROR: Failed extracting text from '{path}': {exc}")
 
@@ -278,6 +412,77 @@ async def read(path: str) -> str:
         raise ToolError("SECURITY_DENIED: Access to sensitive file is forbidden by denylist policy")
     except Exception as e:
         raise ToolError(f"READ_ERROR: {e}")
+
+
+@server.tool("read_document")
+async def read_document(path: str, query: str = "", max_chars: int = 12000) -> str:
+    """Extracts readable text from common workspace documents, with page/slide/sheet markers and optional focused search."""
+    root_path, runtime_home_path = _get_roots()
+    try:
+        safe_path = safe_resolve_path_within_workspace(path, root_path, must_exist=True)
+    except PathJailViolation:
+        raise ToolError("SECURITY_DENIED: Path escapes workspace directory")
+    except FileNotFoundError:
+        raise ToolError(f"FILE_NOT_FOUND: File '{path}' does not exist")
+    try:
+        check_secret_denylist(safe_path, runtime_home=runtime_home_path)
+    except DenylistViolation:
+        raise ToolError("SECURITY_DENIED: Access to sensitive file is forbidden by denylist policy")
+    if not safe_path.is_file():
+        raise ToolError("NOT_A_FILE: read_document expects one file path")
+
+    file_size = safe_path.stat().st_size
+    if file_size > MAX_DOCUMENT_BYTES:
+        raise ToolError(f"FILE_TOO_LARGE: document exceeds {MAX_DOCUMENT_BYTES} bytes")
+    ext = safe_path.suffix.lower()
+    supported = {".pdf", ".docx", ".pptx", ".xlsx", ".csv", ".tsv", ".txt", ".md", ".rst", ".sql", ".tex", ".html", ".htm", ".json", ".yaml", ".yml", ".xml"}
+    if ext not in supported:
+        raise ToolError(f"UNSUPPORTED_DOCUMENT: supported formats are {', '.join(sorted(supported))}")
+
+    try:
+        if ext == ".pdf":
+            text = _extract_pdf_text(safe_path, max_chars=MAX_PDF_TEXT_BYTES)
+        elif ext == ".docx":
+            text = _extract_docx_text(safe_path)
+        elif ext == ".pptx":
+            text = _extract_pptx_text(safe_path)
+        elif ext == ".xlsx":
+            text = _extract_xlsx_text(safe_path)
+        elif ext in {".csv", ".tsv"}:
+            text = _extract_csv_text(safe_path, delimiter="\t" if ext == ".tsv" else ",")
+        else:
+            text = safe_open_read(path, root_path, max_bytes=MAX_DOCUMENT_BYTES, runtime_home=runtime_home_path)
+    except (PathJailViolation, DenylistViolation):
+        raise ToolError("SECURITY_DENIED: document access was blocked by workspace policy")
+    except Exception as exc:
+        raise ToolError(f"DOCUMENT_PARSE_ERROR: {type(exc).__name__}: {str(redact_sensitive_text(str(exc)))[:300]}")
+
+    limit = max(500, min(30000, int(max_chars)))
+    if query.strip():
+        terms = [term for term in re.split(r"\s+", query.strip()) if term]
+        lines = text.splitlines()
+        matches: list[str] = []
+        for index, line in enumerate(lines):
+            if all(re.search(re.escape(term), line, re.IGNORECASE) for term in terms):
+                start = max(0, index - 1)
+                end = min(len(lines), index + 2)
+                excerpt = "\n".join(lines[start:end]).strip()
+                if excerpt and excerpt not in matches:
+                    matches.append(excerpt)
+                if sum(map(len, matches)) >= limit:
+                    break
+        text = "\n\n".join(matches) if matches else "[NO_MATCHES: no lines matched the supplied query]"
+
+    truncated = len(text) > limit
+    text = text[:limit]
+    return json.dumps({
+        "path": safe_path.relative_to(root_path).as_posix(),
+        "format": ext.lstrip("."),
+        "query": query.strip() or None,
+        "text": text,
+        "truncated": truncated,
+        "hint": "Use a focused query or smaller page/section request when truncated; cite only returned page/slide/sheet markers.",
+    }, ensure_ascii=False)
 
 
 @server.tool("list_dir")
@@ -423,8 +628,7 @@ async def read_outline(path: str) -> str:
     return "\n".join(outline[:120])
 
 
-@server.tool("run_check")
-async def run_check(
+async def _run_check_impl(
     command: str,
     args: list[str] | None = None,
     cwd: str = ".",
@@ -507,18 +711,69 @@ async def run_check(
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
     try:
-        proc = subprocess.Popen(
-            full_argv,
-            cwd=str(safe_cwd),
-            env=isolated_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=creationflags,
-        )
+        try:
+            windows_batch = (
+                sys.platform == "win32"
+                and Path(full_argv[0]).suffix.lower() in (".cmd", ".bat")
+            )
+            comspec = isolated_env.get("COMSPEC") or "cmd.exe"
+            if sys.platform == "win32":
+                system_root = isolated_env.get("SystemRoot")
+                system_cmd = Path(system_root) / "System32" / "cmd.exe" if system_root else None
+                if system_cmd is not None and system_cmd.is_file():
+                    comspec = str(system_cmd)
+            if windows_batch:
+                # The guarded-command validator rejects cmd metacharacters in
+                # batch arguments. Also reject percent expansion in the PATH
+                # entry itself, then invoke the shim as the command after /c.
+                # Passing a .cmd directly to CreateProcess (or relying on
+                # shell=True's quoting) can still produce WinError 193.
+                if any(ch in str(full_argv[0]) for ch in ("&", "%", "^", '"', "\n", "\r", "|", "<", ">")):
+                    raise OSError("Batch executable path contains unsafe command characters")
+                launch_command: str | list[str] = [comspec, "/d", "/c", *full_argv]
+            else:
+                launch_command = full_argv
+
+            def _spawn(argv: str | list[str]) -> subprocess.Popen[str]:
+                return subprocess.Popen(
+                    argv,
+                    cwd=str(safe_cwd),
+                    env=isolated_env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    shell=False,
+                    creationflags=creationflags,
+                )
+
+            try:
+                proc = _spawn(launch_command)
+            except OSError as exc:
+                # Some Windows PATH entries expose command shims without a
+                # .cmd suffix. If CreateProcess rejects that entry with
+                # ERROR_BAD_EXE_FORMAT, retry through cmd.exe only after applying
+                # the same strict argument rules used for batch files.
+                if sys.platform != "win32" or windows_batch or getattr(exc, "winerror", None) != 193:
+                    raise
+                forbidden_cmd_chars = ("&", "%", "^", '"', "\n", "\r", "|", "<", ">")
+                if any(ch in str(arg) for arg in (*full_argv, *arg_list) for ch in forbidden_cmd_chars):
+                    raise
+                proc = _spawn([comspec, "/d", "/c", *full_argv])
+        except OSError as exc:
+            safe_error = str(redact_sensitive_text(str(exc)))
+            return json.dumps(
+                {
+                    "status": "failed",
+                    "exit_code": None,
+                    "cwd": rel_cwd,
+                    "command": [Path(full_argv[0]).name, *arg_list],
+                    "error": f"Could not start '{full_argv[0]}': {safe_error}",
+                },
+                ensure_ascii=False,
+            )
         if sys.platform == "win32":
             try:
                 job = WindowsJobObject()
@@ -554,6 +809,33 @@ async def run_check(
     finally:
         if job is not None:
             job.close()
+
+
+@server.tool("run_check")
+async def run_check(
+    command: str,
+    args: list[str] | None = None,
+    cwd: str = ".",
+    timeout_seconds: int = 120,
+) -> str:
+    """Run a guarded project command and always return actionable diagnostics."""
+    try:
+        return await _run_check_impl(command, args, cwd, timeout_seconds)
+    except Exception as exc:
+        # MCP's default exception wrapper hides tool exceptions behind a generic
+        # "Error executing tool" message. Return a redacted structured result so
+        # graph setup nodes and the UI can show the actual reason for failure.
+        safe_error = str(redact_sensitive_text(str(exc))) or type(exc).__name__
+        return json.dumps(
+            {
+                "status": "failed",
+                "exit_code": None,
+                "cwd": cwd,
+                "command": [str(command), *(str(a) for a in (args or []))],
+                "error": safe_error,
+            },
+            ensure_ascii=False,
+        )
 
 
 @server.tool("read_range")

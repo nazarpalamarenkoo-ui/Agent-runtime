@@ -26,15 +26,16 @@ FORBIDDEN_COMMAND_CHARS: Final[frozenset[str]] = frozenset({
 
 BUILTIN_MCP_DOCS: Final[dict[str, dict[str, Any]]] = {
     "fs": {
-        "description": "Sandboxed local workspace filesystem, line/patch editor, and project CLI runner (uv, python, pip, pytest, ruff, mypy, alembic, node, npm, npx, tsc, vitest, eslint, docker, git).",
+        "description": "Sandboxed local workspace filesystem, structured document extraction/search, line/patch editor, and project CLI runner.",
         "usage_guide": (
-            "1. INSPECT: Use 'list_dir', 'grep', 'read', 'read_outline', and 'read_range' to inspect the workspace before editing.\n"
+            "1. INSPECT: Use 'list_dir' to discover files. Use 'read_document' for PDF, Word, PowerPoint, Excel, CSV/TSV, Markdown, SQL, LaTeX, and text so binary document bytes are never sent to the model. It returns bounded extracted text and page/slide markers; pass a focused query for large files. Use 'grep' for code and workspace-wide search.\n"
             "2. EDIT: Use 'write_file' for new files, and 'patch' or 'edit_lines' for targeted edits on existing files. Use 'delete_file' / 'move_file' for cleanup.\n"
             "3. VERIFY: Run real tests, linters, and build commands via 'run_check' and fix any errors before completing."
         ),
         "operation_hints": {
             "list_dir": "Discover workspace directory tree.",
-            "read": "Read text/code files or extract text from .pdf/.docx/.xlsx.",
+            "read": "Read text/code files; for office/PDF documents prefer read_document to get bounded extracted text rather than binary bytes.",
+            "read_document": "Extract bounded readable text from PDF/DOCX/PPTX/XLSX/CSV/TSV/MD/SQL/TEX and related text documents, with source markers; optionally focus by query.",
             "read_outline": "Get AST classes, functions, and line numbers without loading full file bodies.",
             "read_range": "Read exact lines (start_line..end_line) with line numbers before calling edit_lines or patch.",
             "grep": "Search symbols/text across workspace without opening every file.",
@@ -53,21 +54,48 @@ BUILTIN_MCP_DOCS: Final[dict[str, dict[str, Any]]] = {
     "web": {
         "description": "SSRF-protected web research (DuckDuckGo + fetch) and headless Chromium workspace UI preview & interactive DOM testing.",
         "usage_guide": (
-            "1. FRONTEND VERIFICATION: Whenever you build or edit frontend HTML/JS/React files, call 'preview_workspace' (e.g. entry_path='frontend/index.html') "
-            "to inspect rendered DOM elements, layout warnings, console_errors, and network_errors.\n"
-            "2. EXTERNAL RESEARCH: Use 'search_web' and 'fetch_page' for public documentation; use 'browser_open' + 'browser_act' for JS-heavy external sites."
+            "1. FRONTEND VERIFICATION: Whenever you build or edit a browser-facing page or app, call 'preview_workspace' (e.g. entry_path='frontend/index.html') "
+            "to inspect rendered DOM elements, layout warnings, console_errors, and network_errors. Browser navigation/action calls automatically capture a screenshot after each step; the run UI displays them in Live Activity.\n"
+            "2. EXTERNAL RESEARCH: Use 'search_web' and 'fetch_page' for public documentation; use 'browser_open' + 'browser_act' for JS-heavy external sites. For an interactive search, make one verified call to browser_act(action='search', text='<query>'); inspect returned links including their href before clicking a result. Never claim an action unless the returned snapshot proves it."
         ),
         "operation_hints": {
-            "preview_workspace": "Serve workspace over local HTTP and inspect DOM, console errors, and layout in headless Chromium.",
+            "preview_workspace": "Serve workspace over local HTTP and inspect DOM, console errors, and layout in headless Chromium; result includes a screenshot displayed in Live Activity.",
+            "browser_screenshot": "Capture a screenshot of the currently open local or public browser page; result is displayed in Live Activity.",
             "fetch_page": "Fetch a public URL (http/https) and extract readable text/JSON.",
             "search_web": "Search the public web for docs/APIs.",
-            "browser_open": "Open a public URL in headless Chromium.",
-            "browser_snapshot": "Capture current browser DOM elements and console/network errors.",
-            "browser_act": "Interact with an element by numeric data-ar-id (click, fill, press_enter, scroll_down).",
+            "browser_open": "Open a public URL in headless Chromium; returns a screenshot after navigation, shown in Live Activity.",
+            "browser_snapshot": "Capture current browser DOM elements, console/network errors, and a screenshot shown in Live Activity.",
+            "browser_act": "For web search call action='search' with text='<query>'; the tool fills and verifies a visible field, submits, and checks results. Inspect each returned anchor href before clicking. Other actions require a visible id from the latest snapshot; every action returns a screenshot. Never claim an action unless its returned snapshot/receipt confirms it.",
         },
         "examples": (
             'web__preview_workspace({"entry_path": "frontend/index.html", "wait_ms": 1500})',
         ),
+    },
+    "notion": {
+        "description": "Notion workspace search and page tools through the bundled MCP adapter.",
+        "usage_guide": (
+            "1. SEARCH: Use 'search' for pages the configured integration can access.\n"
+            "2. READ: Use 'get_page' to inspect a page before referencing it.\n"
+            "3. WRITE: Use 'create_page' only for a new page under the parent page specified by the user; existing pages are never overwritten."
+        ),
+        "operation_hints": {
+            "search": "Search pages and databases shared with the configured integration.",
+            "get_page": "Read a page and its top-level text blocks by page id.",
+            "create_page": "Create a new child page under a shared parent page; does not edit existing pages.",
+        },
+    },
+    "gmail": {
+        "description": "First-party Gmail MCP adapter using loopback OAuth, read-only mailbox search/read, and draft creation.",
+        "usage_guide": (
+            "1. SEARCH/READ: Use 'search_emails' and 'read_email' for mailbox context.\n"
+            "2. DRAFT: Use 'create_draft' to prepare an email for human review.\n"
+            "3. SAFETY: This adapter does not expose send, forward, delete, or mailbox mutation tools. OAuth uses Gmail read-only and compose scopes."
+        ),
+        "operation_hints": {
+            "search_emails": "Search Gmail with standard Gmail query syntax; read-only.",
+            "read_email": "Read one email by message id without changing mailbox state.",
+            "create_draft": "Create a Gmail draft only; the adapter cannot send it.",
+        },
     },
 }
 
