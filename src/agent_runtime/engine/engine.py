@@ -1115,7 +1115,8 @@ class Engine:
         self,
         slug: str,
         workspace: Path | str | None = None,
+        profile: str | None = None,
     ) -> bool:
         return await self.storage.write(
-            lambda tx: memory_repo.delete_skill(tx.conn, slug=slug, workspace=workspace)
+            lambda tx: memory_repo.delete_skill(tx.conn, slug=slug, workspace=workspace, profile=profile)
         )

@@ -118,7 +118,11 @@ class AllowedTool(StrictModel):
 class KnowledgeConfig(StrictModel):
     mode: KnowledgeMode = Field(
         default=KnowledgeMode.auto,
-        description="Knowledge base access mode: 'auto', 'required', or 'off'.",
+        description=(
+            "Automatic memory retrieval mode. 'auto' includes workspace notes/shared skills only when the agent has "
+            "filesystem access, plus relevant run episodes; 'required' includes workspace memory; 'off' disables "
+            "automatic memory retrieval while keeping explicitly assigned skills."
+        ),
     )
 
 

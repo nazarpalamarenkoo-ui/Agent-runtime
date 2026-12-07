@@ -99,8 +99,8 @@ class KnowledgeSearchExecutor:
                 documents.append({
                     "source": f"episode:{ep.run_id}",
                     "kind": "episodic_memory",
-                    "title": ep.pipeline_id,
-                    "text": f"Task: {ep.task_summary}\nOutcome: {ep.outcome_summary}\nArtifacts: {', '.join(ep.artifacts)}",
+                    "title": f"{ep.outcome_status}: {ep.pipeline_id}",
+                    "text": f"Status: {ep.outcome_status}\nTask: {ep.task_summary}\nOutcome: {ep.outcome_summary}\nArtifacts: {', '.join(ep.artifacts)}",
                 })
 
             # 2. Index workspace files and symbols

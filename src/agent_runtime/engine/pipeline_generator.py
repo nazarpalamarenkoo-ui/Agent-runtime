@@ -9,11 +9,13 @@ from typing import Any
 from agent_runtime.common.secrets import SecretStore
 from agent_runtime.contracts.agent import LLMProfile
 from agent_runtime.contracts.base import SpecId
+from agent_runtime.contracts.pipeline import PipelineSpec
 from agent_runtime.engine.executors.factory import AdapterFactory, DEFAULT_PROVIDER_BASE_URLS
 from agent_runtime.harness.react import extract_json_payload
 from agent_runtime.llm.contracts import ChatMessage, LLMRequest
 from agent_runtime.mcp.contracts import BUILTIN_MCP_DOCS
 from agent_runtime.validation.json_io import loads_strict
+from agent_runtime.validation.pipeline_validator import validate_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -136,18 +138,16 @@ def _discover_verified_profiles(
 
 
 _BLUEPRINT_ARCHITECT_SYSTEM_PROMPT = """You are a Pragmatic Systems Architect & Pipeline Blueprint Compiler.
-Analyze the user's prompt and available MCP tools, and design a COMPACT, FAST execution plan (1 to 3 cohesive phases maximum!).
+Analyze the user's request, the existing workspace, and available MCP tools. Design the smallest plan that can fully deliver the request; use as many cohesive phases as needed, and avoid splitting work without a dependency or ownership reason.
 
-CRITICAL SIMPLICITY & SPEED RULES:
-- Prefer FEWER, stronger nodes over many tiny nodes! Each node has a warm context and can write and test multiple related files in one session.
-- For simple scripts, CLIs, single-service APIs, or small tools: use **1 phase** (`implementation`).
-- For full-stack web apps (Backend + Frontend): use **2 phases** (`backend` with API + models + tests, then `frontend` with UI + build check), or **3 phases** only if complex infra/workers are explicitly requested.
-- PYTHON BACKEND LAYOUT (`uv init`): Whenever a Python backend uses `uv init`, place ALL backend source files inside `backend/src/backend/` (e.g., `backend/src/backend/main.py`, `backend/src/backend/database.py`, `backend/src/backend/models.py`, `backend/src/backend/routers/...`) and tests in `backend/tests/`. NEVER create a separate `backend/app/` alongside `backend/src/backend/`!
-- ALEMBIC: Include `alembic` ONLY if the user explicitly asks for PostgreSQL, MySQL, or Alembic migrations (do NOT add Alembic for simple SQLite apps).
-- Start with a clean, working, modular implementation (clean separation of concerns so the user can iteratively upgrade/extend it later — e.g. swap SQLite to Postgres or add Redis).
-- Every coding phase MUST include running real verification (`pytest`, `python`, `tsc --noEmit`, `npm run build`) inside the same phase before finishing!
-
-Assign `recommended_tools` per phase from the MCP Tools Catalog (`["fs"]` for backend/infra, `["fs", "web"]` for frontend UI phases).
+DESIGN RULES:
+- Respect explicit requirements and existing repository conventions first. Inspect the workspace evidence when supplied; do not replace a working stack or layout without a user requirement.
+- Infer a stack only when the request leaves it open; state that inference in the plan summary/responsibilities. Do not add frameworks, databases, migrations, services, or infrastructure without a task need.
+- Group related files into implementation phases with one clear outcome and role. Add separate setup, review, or verification phases only when they contribute useful work.
+- Assign `recommended_tools` from the catalog according to what each phase must do. Include `fs` for repository work. Add `web` when a phase changes a browser-facing app and needs to launch/inspect it; use other tools only when their operations fit the role. Never request unavailable tools.
+- For browser-facing changes, plan a real local preview and inspect rendered DOM plus console/network errors when the web catalog provides those operations.
+- Include concrete verification that fits the chosen stack and available commands. Do not prescribe unrelated test runners or commands.
+- Set `depends_on` only for actual prerequisites. Phases with disjoint files may run independently.
 
 Respond STRICTLY with raw valid JSON in this exact structure:
 {
@@ -159,10 +159,11 @@ Respond STRICTLY with raw valid JSON in this exact structure:
       "phase_title": "<Phase Title>",
       "role_profile": "<specialist_role_slug>",
       "recommended_tools": ["fs"],
+      "depends_on": ["<phase_id>"],
       "files": [
         {
           "path": "<relative/file/path.ext>",
-          "responsibility": "<Concise 20-40 word specification of what to implement in this file>"
+      "responsibility": "<Specific purpose, behavior, and relevant interfaces for this file>"
         }
       ]
     }
@@ -199,12 +200,193 @@ def _extract_relevant_prompt_sections(
     return "\n\n".join(sections[i] for i in selected_indices)
 
 
+def _preflight_blueprint_stacks(
+    blueprint: Mapping[str, Any],
+    user_prompt: str,
+    workspace_dir: Path | None,
+) -> dict[str, Any]:
+    """Repair a blueprint that omitted an explicitly requested app stack."""
+    repaired = dict(blueprint)
+    phases = []
+    for phase in blueprint.get("phases", []):
+        if isinstance(phase, Mapping):
+            copied = dict(phase)
+            copied["files"] = list(phase.get("files") or [])
+            phases.append(copied)
+    files = [
+        str(item.get("path", "")).replace("\\", "/").lstrip("./")
+        for phase in phases
+        for item in (phase.get("files") or [])
+        if isinstance(item, Mapping) and isinstance(item.get("path"), str)
+    ]
+    prompt_low = user_prompt.lower()
+    explicit_other_backend = any(
+        term in prompt_low for term in ("node.js backend", "golang", "rust backend", "java backend", ".net backend")
+    )
+    backend_requested = any(
+        term in prompt_low
+        for term in ("python backend", "backend на python", "бекенд на python", "fastapi", "django", "flask", "uv init")
+    ) or (
+        not explicit_other_backend
+        and any(term in prompt_low for term in ("backend", "бекенд"))
+        and (
+            any(term in prompt_low for term in ("api", "service", "сервіс", "сервер"))
+            or "python" in prompt_low
+        )
+    )
+    frontend_requested = any(
+        term in prompt_low
+        for term in (
+            "frontend", "front-end", "фронтенд", "фронт", "react", "vite", "next.js", "vue", "svelte",
+            "angular", "typescript", "javascript", "web app", "dashboard", "landing page",
+            "веб-додаток", "інтерфейс", "дашборд",
+        )
+    )
+
+    def append_phase_file(path: str, responsibility: str, phase_hint: str) -> None:
+        target_phase = next(
+            (ph for ph in phases if phase_hint in f"{ph.get('phase_id', '')} {ph.get('phase_title', '')}".lower()),
+            None,
+        )
+        if target_phase is None:
+            target_phase = {
+                "phase_id": f"preflight_{phase_hint}",
+                "phase_title": f"Preflight {phase_hint} scaffold",
+                "role_profile": f"{phase_hint}_engineer",
+                "recommended_tools": ["fs"],
+                "files": [],
+            }
+            phases.append(target_phase)
+        target_phase.setdefault("files", []).append({"path": path, "responsibility": responsibility})
+        files.append(path)
+
+    python_sources = [p for p in files if p.lower().endswith(".py")]
+    existing_python_root = None
+    if workspace_dir:
+        for root, names in (
+            ("backend", ("backend/pyproject.toml", "backend/requirements.txt")),
+            (".", ("pyproject.toml", "requirements.txt")),
+        ):
+            if any((workspace_dir / rel).is_file() for rel in names):
+                existing_python_root = root
+                break
+    if backend_requested and not python_sources:
+        py_source_root = existing_python_root or "backend"
+        py_source_path = (
+            f"{py_source_root}/src/backend/main.py"
+            if py_source_root == "backend"
+            else "src/main.py"
+        )
+        append_phase_file(
+            py_source_path,
+            "Runnable Python backend entrypoint implementing the API/service requested by the user.",
+            "backend",
+        )
+
+    frontend_sources = [
+        p for p in files
+        if p.lower().endswith((".ts", ".tsx", ".js", ".jsx")) and not p.lower().startswith("backend/")
+    ]
+    existing_package_roots = []
+    if workspace_dir:
+        for rel in ("frontend/package.json", "ui/package.json", "client/package.json", "web/package.json", "package.json"):
+            if (workspace_dir / rel).is_file():
+                existing_package_roots.append(rel.rsplit("/", 1)[0] if "/" in rel else ".")
+    if frontend_requested and not frontend_sources:
+        planned_roots = {p.split("/", 1)[0].lower() for p in files if "/" in p and p.lower().endswith((".html", ".css"))}
+        root = next(iter(planned_roots)) if len(planned_roots) == 1 else (
+            existing_package_roots[0] if len(existing_package_roots) == 1 else "frontend"
+        )
+        if any(p.lower().endswith((".html", ".css")) for p in files):
+            source_rel = "src/main.js"
+        elif any(term in prompt_low for term in ("vue",)):
+            source_rel = "src/App.vue"
+        elif any(term in prompt_low for term in ("svelte",)):
+            source_rel = "src/App.svelte"
+        elif any(term in prompt_low for term in ("angular",)):
+            source_rel = "src/app/app.component.ts"
+        elif any(term in prompt_low for term in ("typescript", "react", "vite")):
+            source_rel = "src/App.tsx"
+        else:
+            source_rel = "src/main.js"
+        source_path = f"{root}/{source_rel}" if root != "." else source_rel
+        append_phase_file(
+            source_path,
+            "Frontend application entry component implementing the UI and interactions requested by the user.",
+            "frontend",
+        )
+
+    repaired["phases"] = phases
+    return repaired
+
+
+def _phase_dependency_groups(raw_phases: Sequence[Any]) -> list[list[int]]:
+    entries: list[tuple[int, str, Mapping[str, Any]]] = []
+    for idx, phase in enumerate(raw_phases):
+        if not isinstance(phase, Mapping):
+            continue
+        phase_id = re.sub(
+            r"[^a-zA-Z0-9_-]", "_", str(phase.get("phase_id") or f"phase_{idx + 1}")
+        ).strip("_")[:28] or f"phase_{idx + 1}"
+        entries.append((idx, phase_id, phase))
+    id_to_idx = {phase_id: idx for idx, phase_id, _ in entries}
+    if len(id_to_idx) != len(entries):
+        raise ValueError("Blueprint contains duplicate phase_id values; phase dependencies would be ambiguous.")
+
+    all_legacy = not any("depends_on" in phase for _, _, phase in entries)
+    deps: dict[int, set[int]] = {}
+    previous_idx: int | None = None
+    for idx, phase_id, phase in entries:
+        raw_deps = phase.get("depends_on")
+        if all_legacy or "depends_on" not in phase:
+            dep_indices = [previous_idx] if previous_idx is not None else []
+        elif isinstance(raw_deps, list):
+            dep_indices = []
+            for dep_id in raw_deps:
+                clean_dep = str(dep_id)
+                if clean_dep not in id_to_idx:
+                    raise ValueError(f"Phase '{phase_id}' depends on unknown phase '{clean_dep}'.")
+                dep_index = id_to_idx[clean_dep]
+                if dep_index == idx:
+                    raise ValueError(f"Phase '{phase_id}' cannot depend on itself.")
+                dep_indices.append(dep_index)
+        else:
+            raise ValueError(f"Phase '{phase_id}' depends_on must be a list of phase IDs.")
+        deps[idx] = {dep for dep in dep_indices if dep != idx}
+        previous_idx = idx
+
+    owners: dict[str, int] = {}
+    for idx, _, phase in entries:
+        phase_files = phase.get("files") or []
+        for file_obj in phase_files:
+            if not isinstance(file_obj, Mapping) or not isinstance(file_obj.get("path"), str):
+                continue
+            path = file_obj["path"].replace("\\", "/").lstrip("./").lower()
+            owner = owners.get(path)
+            if owner is not None and owner != idx:
+                deps[idx].add(owner)
+            owners[path] = idx
+
+    groups: list[list[int]] = []
+    remaining = set(deps)
+    complete: set[int] = set()
+    while remaining:
+        ready = sorted(idx for idx in remaining if deps[idx].issubset(complete))
+        if not ready:
+            raise ValueError("Blueprint phase dependencies contain a cycle.")
+        groups.append(ready)
+        complete.update(ready)
+        remaining.difference_update(ready)
+    return groups
+
+
 def _compile_blueprint_to_pipeline_spec(
     blueprint: Mapping[str, Any],
     profiles: dict[str, dict[str, Any]],
     available_tools: Mapping[str, Sequence[str]],
     available_skills: Sequence[str],
     user_prompt: str,
+    workspace_dir: Path | None = None,
     max_files_per_node: int = 4,
 ) -> dict[str, Any]:
     default_prof = next(iter(profiles.keys()))
@@ -229,6 +411,44 @@ def _compile_blueprint_to_pipeline_spec(
                 clean_p = f_obj["path"].strip().replace("\\", "/").lstrip("./")
                 if clean_p and clean_p not in all_blueprint_files:
                     all_blueprint_files.append(clean_p)
+
+    python_sources = [p for p in all_blueprint_files if p.lower().endswith(".py")]
+    python_project_files = [
+        p for p in all_blueprint_files
+        if p.lower().endswith(("pyproject.toml", "requirements.txt"))
+    ]
+    python_paths = python_sources + python_project_files
+    python_root = "backend" if any(p.lower().startswith("backend/") for p in python_paths) else "."
+    python_manifest_path = f"{python_root}/pyproject.toml" if python_root != "." else "pyproject.toml"
+    needs_uv_setup = bool(python_paths)
+    if needs_uv_setup and python_manifest_path not in all_blueprint_files:
+        all_blueprint_files.append(python_manifest_path)
+
+    frontend_files = [
+        p for p in all_blueprint_files
+        if p.lower().endswith((".ts", ".tsx", ".js", ".jsx"))
+        and not p.lower().startswith("backend/")
+    ]
+    planned_package_paths = [
+        p for p in all_blueprint_files
+        if p.lower().endswith("package.json") and not p.lower().startswith("backend/")
+    ]
+    source_roots = {p.split("/", 1)[0].lower() for p in frontend_files if "/" in p}
+    if planned_package_paths:
+        package_json_path = planned_package_paths[0]
+        frontend_root = package_json_path.rsplit("/", 1)[0] if "/" in package_json_path else "."
+    elif "frontend" in source_roots:
+        frontend_root = "frontend"
+        package_json_path = "frontend/package.json"
+    elif len(source_roots) == 1 and next(iter(source_roots)) in {"ui", "client", "web"}:
+        frontend_root = next(iter(source_roots))
+        package_json_path = f"{frontend_root}/package.json"
+    else:
+        frontend_root = "."
+        package_json_path = "package.json"
+    needs_frontend_setup = bool(frontend_files or planned_package_paths)
+    if needs_frontend_setup and package_json_path not in all_blueprint_files:
+        all_blueprint_files.append(package_json_path)
 
     agents_list: list[dict[str, Any]] = []
     agent_nodes_map: dict[str, dict[str, Any]] = {}
@@ -278,10 +498,7 @@ def _compile_blueprint_to_pipeline_spec(
         search_context = f"{phase_title} {nid} {per_file_lines}"
         relevant_prompt_part = _extract_relevant_prompt_sections(user_prompt, search_context, max_chars=5000)
 
-        uses_uv = any(
-            p.lower().endswith("pyproject.toml") or p.lower().startswith("backend/")
-            for p in file_paths
-        )
+        uses_uv = any(p.lower().endswith(".py") for p in file_paths) or python_manifest_path in file_paths
         prompt_low = user_prompt.lower()
         needs_alembic = any("alembic" in p.lower() for p in file_paths) or any(
             kw in prompt_low for kw in ("postgres", "postgresql", "mysql", "mariadb", "alembic")
@@ -292,7 +509,6 @@ def _compile_blueprint_to_pipeline_spec(
             for p in file_paths
         )
         has_test_file = any("test_" in p.lower() and p.endswith(".py") for p in file_paths)
-        has_fe_package = any(p.lower().endswith("package.json") for p in file_paths)
         has_ts_code = any(p.lower().endswith((".ts", ".tsx")) for p in file_paths)
         has_frontend_subdir = any(p.lower().startswith("frontend/") for p in all_blueprint_files)
         fe_cwd = "frontend" if has_frontend_subdir else "."
@@ -309,9 +525,13 @@ def _compile_blueprint_to_pipeline_spec(
                 else " (do NOT run `alembic init` unless PostgreSQL/MySQL migrations are required)"
             )
             extra_rules.append(
-                "SCAFFOLDING (`uv init`): Always initialize the Python backend via `fs__run_check` with `command='uv'` "
-                "(`args=['init', '--package', '--vcs', 'none', '--no-workspace']`, `cwd='backend'`), install deps via `uv add ...`"
-                f"{alembic_part}. Write ALL backend Python modules inside `backend/src/backend/` — NEVER create a parallel `backend/app/` directory!"
+                f"PYTHON PROJECT SETUP: The pipeline setup step has already initialized `{python_manifest_path}` with `uv init`. "
+                "Do NOT rerun `uv init`; inspect the generated manifest and use `uv add ...` for any required dependencies."
+                + (
+                    f"{alembic_part}. Write all backend modules inside `{python_root}/src/backend/`; do not create a parallel app directory."
+                    if python_root == "backend"
+                    else f"{alembic_part}. Preserve the existing Python project layout under `{python_root}`."
+                )
             )
         if has_router_file:
             extra_rules.append(
@@ -320,12 +540,8 @@ def _compile_blueprint_to_pipeline_spec(
             )
         if has_test_file:
             extra_rules.append(
-                "SLICE VERIFICATION: Before finishing, execute `fs__run_check(command='uv', args=['run', 'pytest', '-q', ...], cwd='backend')` "
+                f"SLICE VERIFICATION: Before finishing, execute `fs__run_check(command='uv', args=['run', 'pytest', '-q', ...], cwd='{python_root}')` "
                 "on your slice's test file(s) and fix any real failures in your repo/service/router!"
-            )
-        if has_fe_package:
-            extra_rules.append(
-                f"FRONTEND INSTALL: Run `fs__run_check(command='npm', args=['install'], cwd='{fe_cwd}')` after creating `package.json`."
             )
         if has_ts_code:
             if has_backend_api and has_frontend_subdir:
@@ -353,8 +569,8 @@ def _compile_blueprint_to_pipeline_spec(
             "STRICT ENGINEERING INVARIANTS:\n"
             f"1. Assigned Deliverables: {files_quoted}.\n"
             f"{invariant_2}\n"
-            "3. Write 100% complete, real business logic. NEVER write empty 'pass', 'NotImplementedError', or dummy 'return {}' / 'return []' stubs!\n"
-            "4. NEW FILES: If an assigned deliverable does not exist yet on disk, create it directly with `fs__write_file` — NEVER waste steps calling `fs__read` on files that have not been created yet!"
+            "3. Implement the assigned behavior end to end, following the repository's established patterns. If a detail is genuinely unspecified, choose a small conventional default and record it; do not invent extra product scope.\n"
+            "4. FILE HANDLING: Check assigned paths using the available file tools. Create missing deliverables directly; for existing files, inspect the relevant content and make focused edits. Do not repeat identical reads or directory listings without new evidence."
             f"{extra_block}\n\n"
             f"RELEVANT PROJECT SPECIFICATIONS FROM USER PROMPT:\n{relevant_prompt_part}"
         ).strip()[:9500]
@@ -376,7 +592,8 @@ def _compile_blueprint_to_pipeline_spec(
                 else ("pytest" if uses_uv else ("npx tsc --noEmit" if has_ts_code else "relevant build/test check"))
             )
             task_instructions = (
-                f"STEP 1: Check 'contract.json' and <evidence id=\"workspace_symbol_map\"> (do NOT re-read preloaded files or call 'fs__read' on files you haven't created yet). "
+            "STEP 1: Use the provided contract and workspace evidence. If evidence is insufficient for a change, inspect the relevant file or symbol once, then proceed. "
+            "Create assigned files that are missing; edit existing files using the available targeted tools. Avoid repeating reads that do not change your understanding. "
                 f"STEP 2: Implement complete, production-ready {files_quoted} vertically ({step2_tools}). "
                 f"STEP 3: Verify this slice with 'fs__run_check' ({step3_verify}), then return JSON with status='completed' and created_files={files_list_str}."
             )[:9500]
@@ -400,10 +617,11 @@ def _compile_blueprint_to_pipeline_spec(
             "agent_id": ag_id,
             "output_schema": {"$ref": "schemas/step_output.json"},
             "config": {
-                "max_iterations": 35,
-                "max_tool_calls": 80,
-                "timeout_seconds": 600.0,
-                "tool_timeout_seconds": 120.0,
+                "max_iterations": 8,
+                "max_tool_calls": 12,
+                "max_total_tokens": 30_000,
+                "timeout_seconds": 120.0,
+                "tool_timeout_seconds": 30.0,
                 "approval_mode": "destructive_only",
                 "allow_ask_human": False,
                 "allow_skill_learning": True,
@@ -449,9 +667,110 @@ def _compile_blueprint_to_pipeline_spec(
     last_coding_node_id: str | None = None
     all_assigned_paths_low: set[str] = {p.lower() for p in all_blueprint_files}
 
-    for p_idx, ph in enumerate(raw_phases, start=1):
+    if (needs_uv_setup or needs_frontend_setup) and "run_check" not in available_tools.get("fs", ()):
+        raise ValueError("Generated project setup requires the fs.run_check operation, but it is unavailable.")
+
+    def _append_run_check(node_id_hint: str, command: str, args: list[str], cwd: str) -> str:
+        setup_id = _alloc_id(node_id_hint, "setup")
+        nodes.append({
+            "id": setup_id,
+            "type": "mcp_call",
+            "tool": "fs",
+            "operation": "run_check",
+            "arguments": {
+                "command": command,
+                "args": args,
+                "cwd": cwd,
+                "timeout_seconds": 180,
+            },
+            "timeout_seconds": 185.0,
+        })
+        edges.append({"from": prev_node_id, "to": setup_id})
+        return setup_id
+
+    if needs_uv_setup:
+        python_manifest = workspace_dir / python_manifest_path if workspace_dir else None
+        if python_manifest is None or not python_manifest.is_file():
+            prev_node_id = _append_run_check(
+                "setup_uv_project",
+                "uv",
+                ["init", "--package", "--vcs", "none", "--no-workspace"],
+                python_root,
+            )
+
+    if needs_frontend_setup:
+        package_json = workspace_dir / package_json_path if workspace_dir else None
+        if package_json is None or not package_json.is_file():
+            package_agent_id = _create_agent_and_node(
+                node_id_hint="setup_frontend_manifest",
+                profile_hint="frontend_project_setup",
+                file_specs=[{
+                    "path": package_json_path,
+                    "responsibility": (
+                        "Frontend package manifest with dependencies required by the planned UI, "
+                        "and working dev/build scripts for the selected frontend stack."
+                    ),
+                }],
+                phase_title="Frontend package setup",
+                req_tools=["fs"],
+                is_planner=False,
+            )
+            package_node = agent_nodes_map[package_agent_id]
+            package_node["config"]["task_instructions"] = (
+                f"Create `{package_json_path}` as a complete frontend package manifest. Include the runtime and "
+                "development dependencies needed by the planned frontend and scripts for development and production build. "
+                "Do not read the missing manifest; create it with fs__write_file. The next pipeline step runs npm install. "
+                f"Return JSON with status='completed' and created_files=['{package_json_path}']."
+            )
+            for agent in agents_list:
+                if agent["id"] == f"ag_{package_agent_id}"[:55]:
+                    agent["role_instructions"] = (
+                        "You are the frontend package setup specialist. Create only the assigned package manifest. "
+                        "Use the architecture and user requirements to choose the required packages and scripts. "
+                        "Do not implement application source files."
+                    )
+                    break
+            nodes.append(package_node)
+            edges.append({"from": prev_node_id, "to": package_agent_id})
+            prev_node_id = package_agent_id
+        prev_node_id = _append_run_check(
+            "setup_npm_frontend",
+            "npm",
+            ["install"],
+            frontend_root,
+        )
+
+    phase_groups = _phase_dependency_groups(raw_phases)
+    phase_group_by_index = {
+        phase_index: group_index
+        for group_index, group in enumerate(phase_groups)
+        for phase_index in group
+    }
+    active_phase_group: int | None = None
+    active_parallel_node: str | None = None
+    active_parallel_tails: list[str] = []
+
+    def _finish_parallel_phase_group() -> None:
+        nonlocal prev_node_id, active_phase_group, active_parallel_node, active_parallel_tails
+        if active_parallel_node is not None and active_parallel_tails:
+            merge_id = _alloc_id(f"phase_merge_{active_phase_group or 1}", "merge")
+            nodes.append({"id": merge_id, "type": "merge", "strategy": "all"})
+            edges.extend({"from": tail, "to": merge_id} for tail in active_parallel_tails)
+            prev_node_id = merge_id
+        active_phase_group = None
+        active_parallel_node = None
+        active_parallel_tails = []
+
+    phase_order = [phase_index for group in phase_groups for phase_index in group]
+    for phase_index in phase_order:
+        p_idx = phase_index + 1
+        ph = raw_phases[phase_index]
         if not isinstance(ph, Mapping):
             continue
+        phase_group_index = phase_group_by_index[p_idx - 1]
+        if active_phase_group != phase_group_index:
+            _finish_parallel_phase_group()
+            active_phase_group = phase_group_index
         phase_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(ph.get("phase_id") or f"phase_{p_idx}")).strip("_")[:28] or f"phase_{p_idx}"
         phase_title = str(ph.get("phase_title") or phase_id)
         role_prof = str(ph.get("role_profile") or phase_id)
@@ -462,6 +781,10 @@ def _compile_blueprint_to_pipeline_spec(
             if isinstance(f_obj, Mapping) and isinstance(f_obj.get("path"), str):
                 clean_p = f_obj["path"].strip().replace("\\", "/").lstrip("./")
                 if clean_p and clean_p not in ("contract.json", "architecture.md", "PROJECT_STATUS.md"):
+                    if needs_uv_setup and clean_p.lower() == python_manifest_path.lower():
+                        continue
+                    if needs_frontend_setup and clean_p.lower() == package_json_path.lower():
+                        continue
                     file_specs.append({
                         "path": clean_p,
                         "responsibility": str(f_obj.get("responsibility") or f"Implement complete working code for {clean_p}.").strip(),
@@ -469,6 +792,14 @@ def _compile_blueprint_to_pipeline_spec(
 
         if not file_specs:
             continue
+
+        phase_group = phase_groups[phase_group_index]
+        is_parallel_phase = len(phase_group) > 1
+        if is_parallel_phase and active_parallel_node is None:
+            active_parallel_node = _alloc_id(f"phase_parallel_{phase_group_index + 1}", "parallel")
+            nodes.append({"id": active_parallel_node, "type": "parallel"})
+            edges.append({"from": prev_node_id, "to": active_parallel_node})
+        phase_parent_id = active_parallel_node if is_parallel_phase else prev_node_id
 
         # Ensure essential runnable bootstrap files are never omitted by the blueprint LLM
         phase_paths_low = {f["path"].lower() for f in file_specs}
@@ -490,35 +821,19 @@ def _compile_blueprint_to_pipeline_spec(
                     "responsibility": "FastAPI application entrypoint mounting all API routers, CORS middleware, lifespan/DB init, and /health endpoint.",
                 })
                 all_assigned_paths_low.add(be_main.lower())
-            if "backend/pyproject.toml" not in all_assigned_paths_low and "backend/requirements.txt" not in all_assigned_paths_low:
-                file_specs.insert(0, {
-                    "path": "backend/pyproject.toml",
-                    "responsibility": "Python project dependencies and pytest configuration for the backend service.",
-                })
+            if "backend/requirements.txt" not in all_assigned_paths_low:
                 all_assigned_paths_low.add("backend/pyproject.toml")
 
-        has_fe_ts = any(p.startswith("frontend/") and p.endswith((".ts", ".tsx")) for p in phase_paths_low)
-        if has_fe_ts:
-            fe_bootstrap = [
-                ("frontend/package.json", "Frontend dependencies (React, Vite, TypeScript, router/client libs) and dev/build scripts."),
-                ("frontend/tsconfig.json", "TypeScript compiler configuration matching Vite + React JSX."),
-                ("frontend/vite.config.ts", "Vite build & dev server configuration with API proxy to backend."),
-                ("frontend/index.html", "HTML shell mounting #root and loading /src/main.tsx."),
-                ("frontend/src/main.tsx", "React 18 root entrypoint rendering App inside providers."),
-                ("frontend/src/App.tsx", "Root React component with navigation/routing wiring all feature pages together."),
-            ]
-            for boot_path, boot_resp in fe_bootstrap:
-                if boot_path.lower() not in all_assigned_paths_low and boot_path.lower() not in phase_paths_low:
-                    file_specs.append({"path": boot_path, "responsibility": boot_resp})
-                    all_assigned_paths_low.add(boot_path.lower())
-
-        if any(f["path"].endswith((".html", ".tsx", ".jsx")) for f in file_specs) and "web" in available_tools and "web" not in raw_tools:
+        frontend_extensions = (".html", ".css", ".js", ".jsx", ".ts", ".tsx", ".vue", ".svelte")
+        is_frontend_work = any(f["path"].lower().endswith(frontend_extensions) for f in file_specs)
+        if is_frontend_work and "web" in available_tools and "web" not in raw_tools:
             raw_tools.append("web")
 
         chunks = [
             file_specs[i : i + max_files_per_node]
             for i in range(0, len(file_specs), max_files_per_node)
         ]
+        phase_tail_id = phase_parent_id
         is_infra_phase = any(w in f"{phase_id} {role_prof}".lower() for w in ("infra", "devops", "observability", "docker"))
         for c_idx, chunk in enumerate(chunks, start=1):
             node_hint = phase_id if len(chunks) == 1 else f"{phase_id}_{c_idx}"
@@ -531,11 +846,17 @@ def _compile_blueprint_to_pipeline_spec(
                 is_planner=False,
             )
             nodes.append(agent_nodes_map[nid])
-            edges.append({"from": prev_node_id, "to": nid})
-            prev_node_id = nid
+            edges.append({"from": phase_tail_id, "to": nid})
+            phase_tail_id = nid
             last_agent_node_id = nid
             if not is_infra_phase:
                 last_coding_node_id = nid
+        if is_parallel_phase:
+            active_parallel_tails.append(phase_tail_id)
+        else:
+            prev_node_id = phase_tail_id
+
+    _finish_parallel_phase_group()
 
     # Single lightweight final validator + gate at the end of the pipeline
     # Route validation failures back to the last application coding node (not DevOps/infra)
@@ -570,7 +891,7 @@ def _compile_blueprint_to_pipeline_spec(
             "fallback_profiles": others[:4],
         }
 
-    return {
+    compiled_spec = {
         "schema_version": 1,
         "pipeline": {"id": clean_pid, "name": pipe_name, "version": 1},
         "interactive_review": True,
@@ -580,6 +901,28 @@ def _compile_blueprint_to_pipeline_spec(
         "nodes": nodes,
         "edges": edges,
     }
+    typed_spec = PipelineSpec.model_validate(compiled_spec)
+    report = validate_pipeline(typed_spec)
+    if not report.ok:
+        details = "; ".join(issue.message for issue in report.errors[:6])
+        raise ValueError(f"Generated graph failed preflight validation: {details}")
+
+    setup_calls = [
+        node for node in nodes
+        if node.get("type") == "mcp_call"
+        and node.get("tool") == "fs"
+        and node.get("operation") == "run_check"
+    ]
+    if needs_uv_setup and workspace_dir is not None and not (workspace_dir / python_manifest_path).is_file():
+        if not any(node.get("arguments", {}).get("command") == "uv" for node in setup_calls):
+            raise ValueError("Generated graph preflight failed: Python project is missing its uv initialization step.")
+    if needs_frontend_setup and not any(
+        node.get("arguments", {}).get("command") == "npm"
+        and node.get("arguments", {}).get("args") == ["install"]
+        for node in setup_calls
+    ):
+        raise ValueError("Generated graph preflight failed: frontend project is missing its npm install step.")
+    return compiled_spec
 
 
 async def generate_pipeline_from_prompt(
@@ -648,7 +991,7 @@ async def generate_pipeline_from_prompt(
         f"NORMALIZED MCP TOOLS CATALOG (with permissions and usage rules):\n"
         f"{json.dumps(catalog_summary, ensure_ascii=False, indent=2)}\n\n"
         f"USER PROJECT PROMPT:\n{prompt}\n\n"
-        "Design a COMPACT repository blueprint (1 to 3 cohesive phases maximum) now."
+        "Design a repository blueprint sized to the actual request. Prefer a compact graph without omitting necessary work."
     )
 
     sel_p = (selected_provider or "").strip().lower()
@@ -674,7 +1017,12 @@ async def generate_pipeline_from_prompt(
     sorted_prof_items = sorted(profiles.items(), key=_profile_priority)
 
     last_error: Exception | None = None
+    generation_loop = asyncio.get_running_loop()
+    generation_deadline = generation_loop.time() + 60.0
     for prof_id, prof_dict in sorted_prof_items:
+        remaining_budget = generation_deadline - generation_loop.time()
+        if remaining_budget <= 0:
+            break
         try:
             is_gemini = prof_dict["provider"].lower() in ("gemini", "google")
             eff_max_out = 8192 if is_gemini else 4096
@@ -699,16 +1047,21 @@ async def generate_pipeline_from_prompt(
                 max_tokens=eff_max_out,
                 temperature=0.0,
             )
-            resp = await asyncio.wait_for(adapter.generate(req), timeout=35.0)
+            resp = await asyncio.wait_for(
+                adapter.generate(req),
+                timeout=min(35.0, remaining_budget),
+            )
             cleaned = extract_json_payload(resp.content or "")
             parsed, _ = loads_strict(cleaned)
             if isinstance(parsed, Mapping) and isinstance(parsed.get("phases"), list) and parsed["phases"]:
+                preflight_blueprint = _preflight_blueprint_stacks(parsed, prompt, workspace_dir)
                 return _compile_blueprint_to_pipeline_spec(
-                    parsed,
+                    preflight_blueprint,
                     profiles,
                     tools_map,
                     available_skills=discovered_skills,
                     user_prompt=prompt,
+                    workspace_dir=workspace_dir,
                     max_files_per_node=4,
                 )
         except Exception as exc:
@@ -721,4 +1074,5 @@ async def generate_pipeline_from_prompt(
             last_error = exc
             continue
 
-    raise RuntimeError(f"LLM pipeline compiler failed across available profiles: {last_error}")
+    detail = str(last_error) if last_error is not None else "generation time budget exhausted before a blueprint was produced"
+    raise RuntimeError(f"LLM pipeline compiler failed within the 60-second generation budget: {detail}")

@@ -380,6 +380,7 @@ class RunRunner:
             preflight_check(
                 spec,
                 mcp_recipes=recipe_map,
+                secret_store=self.mcp_manager.secret_store if self.mcp_manager else None,
                 workspace_dir=effective_ws,
                 storage_home=self.mcp_manager.storage_home if self.mcp_manager else None,
             )
@@ -447,11 +448,18 @@ class RunRunner:
 
             failed_node = next((n for n in node_map.values() if n.status == NodeStatus.failed), None)
             if failed_node is not None:
-                return await self._terminate_run(
+                terminated_run = await self._terminate_run(
                     RunTrigger.fatal_error,
                     Actor.engine,
                     error=failed_node.error,
                 )
+                if terminated_run.status == RunStatus.failed:
+                    await self._record_project_episode(
+                        current_run,
+                        list(node_map.values()),
+                        outcome_status="failed",
+                    )
+                return terminated_run
 
             if self._escalated_for_approval and not self._active_tasks:
                 await apply_run_transition(
@@ -638,24 +646,38 @@ class RunRunner:
         self,
         current_run: Run,
         final_nodes: list[NodeExecution],
+        *,
+        outcome_status: str = "succeeded",
     ) -> None:
         if not current_run.workspace:
             return
         try:
-            task_str = (
-                json.dumps(current_run.input, ensure_ascii=False)
-                if not isinstance(current_run.workspace, bool)
-                else str(current_run.input)
+            task_value = (
+                next(
+                    (current_run.input.get(name) for name in ("task", "prompt", "initial_task", "user_prompt") if current_run.input.get(name)),
+                    None,
+                )
+                if isinstance(current_run.input, Mapping)
+                else None
             )
+            task_str = str(task_value) if task_value is not None else json.dumps(current_run.input, ensure_ascii=False)
             out_node = next(
                 (n for n in reversed(final_nodes) if n.output is not None),
                 None,
             )
-            outcome_str = (
-                json.dumps(out_node.output, ensure_ascii=False)
-                if out_node is not None
-                else "Run succeeded"
-            )
+            if outcome_status == "failed":
+                failed_node = next((node for node in final_nodes if node.status == NodeStatus.failed), None)
+                failure_detail = failed_node.error.message if failed_node and failed_node.error else "Unknown node failure"
+                outcome_str = (
+                    f"Failed at node '{failed_node.key.node_id}': {failure_detail}"
+                    if failed_node else f"Run failed: {failure_detail}"
+                )
+            else:
+                outcome_str = (
+                    json.dumps(out_node.output, ensure_ascii=False)
+                    if out_node is not None
+                    else "Run succeeded"
+                )
 
             def _save_ep(tx) -> None:
                 cursor = tx.conn.execute(
@@ -670,14 +692,24 @@ class RunRunner:
                     workspace=current_run.workspace or "",
                     task_summary=task_str[:500],
                     outcome_summary=outcome_str[:500],
+                    outcome_status=outcome_status,
                     artifacts=art_paths,
                     created_at=self.clock.now(),
                 )
                 memory_repo.insert_episode(tx.conn, ep)
 
             await self.storage.write(_save_ep)
+            recent_episodes = await self.storage.read(
+                lambda conn: memory_repo.list_episodes(conn, workspace=current_run.workspace, limit=50)
+            )
+            await asyncio.to_thread(
+                memory_repo.write_repeated_task_hook_proposals,
+                current_run.workspace,
+                recent_episodes,
+                now=self.clock.now(),
+            )
         except Exception as exc:
-            logger.debug("Could not record project episode for run %s: %s", self.run_id, exc)
+            logger.debug("Could not record project episode or hook proposal for run %s: %s", self.run_id, exc)
 
     def _extract_last_feedback(
         self,

@@ -45,17 +45,17 @@ class ApprovalPolicyMode(StrEnum):
 
 
 class AgentNodeConfig(StrictModel):
-    max_iterations: StrictInt = Field(default=30, ge=1, le=MAX_AGENT_ITERATIONS)
-    timeout_seconds: StrictFiniteFloat = Field(default=300.0, gt=0.0, le=MAX_AGENT_TIMEOUT_SECONDS)
+    max_iterations: StrictInt = Field(default=12, ge=1, le=MAX_AGENT_ITERATIONS)
+    timeout_seconds: StrictFiniteFloat = Field(default=120.0, gt=0.0, le=MAX_AGENT_TIMEOUT_SECONDS)
     task_instructions: str = Field(
         default="",
         max_length=10_000,
         description="Trusted instructions describing what the agent should accomplish.",
     )
-    max_tool_calls: StrictInt = Field(default=60, ge=1, le=200)
-    max_total_tokens: StrictInt = Field(default=500_000, ge=1)
+    max_tool_calls: StrictInt = Field(default=24, ge=1, le=200)
+    max_total_tokens: StrictInt = Field(default=60_000, ge=1)
     max_observation_bytes: StrictInt = Field(default=64 * 1024, ge=256)
-    tool_timeout_seconds: StrictFiniteFloat = Field(default=30.0, gt=0.0, le=300.0)
+    tool_timeout_seconds: StrictFiniteFloat = Field(default=20.0, gt=0.0, le=300.0)
     approval_mode: ApprovalPolicyMode = Field(
         default=ApprovalPolicyMode.destructive_only,
         description="Human approval policy: 'strict' (write+destructive), 'destructive_only', or 'autonomous'.",

@@ -169,7 +169,64 @@ def preflight_check(
                             raise PreflightError(err)
 
     # 5. Validate MCP recipes, operations, working dirs, and env secrets
+    direct_mcp_nodes = [node for node in spec.nodes if getattr(node, "type", None) == "mcp_call"]
+    if direct_mcp_nodes and mcp_recipes is None:
+        node = direct_mcp_nodes[0]
+        raise PreflightError(StructuredError.create(
+            code=ErrorCode.tool_failed,
+            message=(
+                f"MCP node '{node.id}' requires an active MCP registry. Start/configure the runtime MCP service "
+                "and sync its built-in servers before starting this run."
+            ),
+        ))
     if mcp_recipes is not None:
+        # Direct MCP nodes bypass AgentNode.allowed_tools. Validate them before
+        # the run starts so missing integrations or credentials do not fail only
+        # after upstream nodes have already consumed time and model tokens.
+        for node in direct_mcp_nodes:
+            tool_slug = str(getattr(node, "tool", ""))
+            operation = str(getattr(node, "operation", ""))
+            recipe = mcp_recipes.get(tool_slug)
+            if recipe is None:
+                raise PreflightError(StructuredError.create(
+                    code=ErrorCode.tool_failed,
+                    message=(
+                        f"MCP node '{node.id}' requires server '{tool_slug}', but it is not registered. "
+                        "Register the integration in MCP & Secrets, then retry the run."
+                    ),
+                ))
+            if operation not in recipe.operations:
+                raise PreflightError(StructuredError.create(
+                    code=ErrorCode.tool_failed,
+                    message=(
+                        f"MCP node '{node.id}' calls '{tool_slug}.{operation}', but that operation is not "
+                        "available in the registered server. Sync or re-register the server and choose an available operation."
+                    ),
+                ))
+            if recipe.working_dir == WorkingDirKind.workspace and workspace_dir is None:
+                raise PreflightError(StructuredError.create(
+                    code=ErrorCode.tool_failed,
+                    message=(
+                        f"MCP node '{node.id}' uses '{tool_slug}', which requires a workspace. "
+                        "Choose a project folder before starting the run."
+                    ),
+                ))
+            if secret_store is not None:
+                for env_var, cred_ref in recipe.env.items():
+                    if secret_store.get_secret(cred_ref) is None:
+                        hint = (
+                            "Open MCP & Secrets, store the required credential, and retry."
+                            if tool_slug in {"notion", "gmail"}
+                            else f"Run 'agentctl secrets set {cred_ref}' to configure it."
+                        )
+                        raise PreflightError(StructuredError.create(
+                            code=ErrorCode.tool_failed,
+                            message=(
+                                f"MCP node '{node.id}' cannot start: credential '{cred_ref}' required for "
+                                f"{tool_slug}.{operation} ({env_var}) is missing. {hint}"
+                            ),
+                        ))
+
         for agent in spec.agents:
             for at in agent.allowed_tools:
                 recipe = mcp_recipes.get(at.tool)

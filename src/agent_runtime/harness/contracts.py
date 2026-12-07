@@ -66,11 +66,11 @@ class HarnessStopReason(StrEnum):
 
 
 class HarnessConfig(StrictModel):
-    max_steps: StrictInt = Field(default=30, ge=1, le=MAX_HARNESS_STEPS)
-    max_tool_calls: StrictInt = Field(default=60, ge=1, le=MAX_TOOL_CALLS_PER_RUN)
-    max_total_tokens: StrictInt = Field(default=500_000, ge=1)
+    max_steps: StrictInt = Field(default=12, ge=1, le=MAX_HARNESS_STEPS)
+    max_tool_calls: StrictInt = Field(default=24, ge=1, le=MAX_TOOL_CALLS_PER_RUN)
+    max_total_tokens: StrictInt = Field(default=60_000, ge=1)
     max_policy_denials: StrictInt = Field(default=MAX_POLICY_DENIALS, ge=1, le=20)
-    tool_timeout_seconds: StrictFiniteFloat = Field(default=10.0, gt=0.0, le=300.0)
+    tool_timeout_seconds: StrictFiniteFloat = Field(default=20.0, gt=0.0, le=300.0)
     max_observation_bytes: StrictInt = Field(default=MAX_OBSERVATION_BYTES, ge=256)
     enforce_approval: bool = False
     approval_mode: ApprovalPolicyMode = ApprovalPolicyMode.strict

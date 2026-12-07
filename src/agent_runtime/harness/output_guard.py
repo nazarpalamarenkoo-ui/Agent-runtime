@@ -16,9 +16,7 @@ _CREATE_FILE_REF_RE = re.compile(
 _QUOTED_PATH_RE = re.compile(r"['\"]([a-zA-Z0-9_./-]+\.[a-zA-Z0-9]{1,8})['\"]")
 _CREATED_FILES_LIST_RE = re.compile(r"created_files\s*=\s*\[([^\]]+)\]")
 
-_FILE_EXT_PATTERN = (
-    r"[a-zA-Z0-9_./-]+\.(?:py|sql|proto|html|htm|css|js|jsx|ts|tsx|json|yml|yaml|md|txt|sh|dockerfile)"
-)
+_FILE_EXT_PATTERN = r"[a-zA-Z0-9_./-]+\.[a-zA-Z][a-zA-Z0-9]{0,11}"
 _ANY_FILE_PATH_RE = re.compile(
     rf"['\"`]({_FILE_EXT_PATTERN}|(?:[a-zA-Z0-9_./-]+/)?Dockerfile)['\"`]",
     flags=re.IGNORECASE,

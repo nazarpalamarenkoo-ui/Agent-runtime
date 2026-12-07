@@ -45,7 +45,7 @@ async def execute_tool_step(
     typed_call_id = CallId(call_id)
     is_mutation = effect in (ToolEffect.write, ToolEffect.destructive)
     now = storage.clock.now()
-    eff_timeout = max(float(config.tool_timeout_seconds), 130.0) if operation == "run_check" else float(config.tool_timeout_seconds)
+    eff_timeout = float(config.tool_timeout_seconds)
 
     args_payload_id = id_generator.payload_id()
     args_payload = PayloadRecord(

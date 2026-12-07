@@ -40,6 +40,11 @@ from agent_runtime.storage.repositories import events, payloads
 from agent_runtime.validation.schema_resolver import SchemaResolver
 
 _TEMPLATE_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_.\-\[\]]+)\s*\}\}")
+_MISSING_TEMPLATE_VALUE = object()
+
+
+class TemplateResolutionError(ValueError):
+    """A required node template path is absent from its incoming payload."""
 
 
 def _resolve_dotted_path(root: Any, path: str) -> Any:
@@ -58,24 +63,36 @@ def _resolve_dotted_path(root: Any, path: str) -> Any:
             if 0 <= idx < len(cur):
                 cur = cur[idx]
             else:
-                return None
+                return _MISSING_TEMPLATE_VALUE
         else:
-            return None
+            return _MISSING_TEMPLATE_VALUE
     return cur
 
 
-def render_template_value(value: Any, context: Any) -> Any:
-    """Recursively interpolates {{ path }} expressions in strings, lists, and dicts."""
+def render_template_value(value: Any, context: Any, *, strict: bool = False) -> Any:
+    """Recursively interpolate ``{{ path }}``; strict mode rejects missing paths."""
     if isinstance(value, str):
         full_match = _TEMPLATE_VAR_RE.fullmatch(value.strip())
         if full_match:
-            resolved = _resolve_dotted_path(context, full_match.group(1))
-            return resolved if resolved is not None else value
+            path = full_match.group(1)
+            resolved = _resolve_dotted_path(context, path)
+            if resolved is _MISSING_TEMPLATE_VALUE:
+                if strict:
+                    raise TemplateResolutionError(f"Required template value '{{{{ {path} }}}}' was not found")
+                return value
+            if strict and resolved is None:
+                raise TemplateResolutionError(f"Required template value '{{{{ {path} }}}}' resolved to null")
+            return resolved
 
         def _repl(m: re.Match[str]) -> str:
-            resolved = _resolve_dotted_path(context, m.group(1))
-            if resolved is None:
+            path = m.group(1)
+            resolved = _resolve_dotted_path(context, path)
+            if resolved is _MISSING_TEMPLATE_VALUE:
+                if strict:
+                    raise TemplateResolutionError(f"Required template value '{{{{ {path} }}}}' was not found")
                 return m.group(0)
+            if strict and resolved is None:
+                raise TemplateResolutionError(f"Required template value '{{{{ {path} }}}}' resolved to null")
             if isinstance(resolved, (dict, list)):
                 return json.dumps(resolved, ensure_ascii=False)
             return str(resolved)
@@ -83,11 +100,11 @@ def render_template_value(value: Any, context: Any) -> Any:
         return _TEMPLATE_VAR_RE.sub(_repl, value)
 
     if isinstance(value, Mapping):
-        return {k: render_template_value(v, context) for k, v in value.items()}
+        return {k: render_template_value(v, context, strict=strict) for k, v in value.items()}
     if isinstance(value, list):
-        return [render_template_value(v, context) for v in value]
+        return [render_template_value(v, context, strict=strict) for v in value]
     if isinstance(value, tuple):
-        return [render_template_value(v, context) for v in value]
+        return [render_template_value(v, context, strict=strict) for v in value]
     return value
 
 
@@ -231,7 +248,19 @@ class McpCallNodeExecutor:
                 )
             )
 
-        rendered_args = render_template_value(dict(self.node_spec.arguments), input_data)
+        try:
+            rendered_args = render_template_value(dict(self.node_spec.arguments), input_data, strict=True)
+        except TemplateResolutionError as exc:
+            raise NodeExecutionError(
+                StructuredError.create(
+                    code=ErrorCode.tool_failed,
+                    message=(
+                        f"McpCallNode '{key.node_id}' could not resolve its arguments: {exc}. "
+                        "Check the incoming node output and use the correct template path. "
+                        "The MCP tool was not called."
+                    ),
+                )
+            ) from exc
         if not isinstance(rendered_args, Mapping):
             rendered_args = {}
 
@@ -263,6 +292,40 @@ class McpCallNodeExecutor:
                 parsed_data = json.loads(raw)
             except Exception:
                 parsed_data = raw
+
+        if self.node_spec.operation == "run_check" and isinstance(parsed_data, Mapping):
+            status = str(parsed_data.get("status", "")).lower()
+            if status and status != "ok":
+                arguments = dict(rendered_args)
+                command = str(arguments.get("command", "<unknown>"))
+                command_args = arguments.get("args", [])
+                cwd = str(arguments.get("cwd", "."))
+                exit_code = parsed_data.get("exit_code")
+                reason = parsed_data.get("error") or parsed_data.get("stderr") or parsed_data.get("stdout")
+                reason_text = str(reason or "No command output was returned.").strip()
+                if len(reason_text) > 300:
+                    reason_text = reason_text[-300:]
+                message = (
+                    f"Command {command} {command_args} failed in '{cwd}' "
+                    f"(status={status}, exit_code={exit_code}): {reason_text}"
+                )
+                raise NodeExecutionError(
+                    StructuredError.create(
+                        code=ErrorCode.tool_failed,
+                        message=message,
+                        details={
+                            "operation": "run_check",
+                            "command": command,
+                            "args": command_args,
+                            "cwd": cwd,
+                            "status": status,
+                            "exit_code": exit_code,
+                            "stdout": str(parsed_data.get("stdout", ""))[-1000:],
+                            "stderr": str(parsed_data.get("stderr", ""))[-1000:],
+                            "error": str(parsed_data.get("error", ""))[-1000:],
+                        },
+                    )
+                )
 
         result = {
             "tool": self.node_spec.tool,

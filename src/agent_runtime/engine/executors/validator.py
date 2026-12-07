@@ -602,6 +602,66 @@ def _check_typescript_consistency(workspace_dir: Path) -> list[str]:
     return errors[:10]
 
 
+def _check_frontend_build(workspace_dir: Path) -> list[str]:
+    ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", ".agent_memory", "dist", "build"}
+    package_files = [
+        p for p in sorted(workspace_dir.rglob("package.json"))
+        if not any(part in ignored or part.startswith(".") for part in p.relative_to(workspace_dir).parts)
+    ]
+    source_exts = {".js", ".jsx", ".ts", ".tsx"}
+    errors: list[str] = []
+    checked = 0
+
+    if not package_files:
+        has_frontend_sources = any(
+            p.is_file()
+            and p.suffix.lower() in source_exts
+            and not any(part in ignored or part.startswith(".") for part in p.relative_to(workspace_dir).parts)
+            for p in workspace_dir.rglob("*")
+        )
+        return ["MISSING FRONTEND MANIFEST: JavaScript/TypeScript files exist but no package.json was found."] if has_frontend_sources else []
+
+    npm_bin = shutil.which("npm.cmd") or shutil.which("npm")
+    for package_file in package_files:
+        try:
+            package_data = json.loads(package_file.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue  # The general JSON validator reports malformed package manifests.
+        scripts = package_data.get("scripts", {}) if isinstance(package_data, Mapping) else {}
+        if not isinstance(scripts, Mapping) or not scripts.get("build"):
+            continue
+        if not npm_bin:
+            errors.append("FRONTEND BUILD UNAVAILABLE: npm is not installed or is not on PATH.")
+            break
+        checked += 1
+        try:
+            proc = subprocess.run(
+                [npm_bin, "run", "build"],
+                cwd=str(package_file.parent),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120,
+            )
+        except subprocess.TimeoutExpired as exc:
+            tail = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            errors.append(f"FRONTEND BUILD TIMEOUT in '{package_file.parent.relative_to(workspace_dir).as_posix() or '.'}' after 120s.\n{tail[-1000:]}")
+            break
+        except Exception as exc:
+            errors.append(f"FRONTEND BUILD ERROR in '{package_file.parent}': {exc}")
+            break
+        if proc.returncode != 0:
+            output = f"{proc.stdout}\n{proc.stderr}".strip()[-1400:]
+            rel_root = package_file.parent.relative_to(workspace_dir).as_posix() or "."
+            errors.append(f"FRONTEND BUILD FAILED in '{rel_root}' (exit {proc.returncode}).\n{output}")
+            break
+
+    if checked == 0 and not errors:
+        return []
+    return errors[:5]
+
+
 def _check_docker_files(workspace_dir: Path) -> list[str]:
     ignored = {".git", ".venv", "venv", "node_modules", "__pycache__", ".agent_memory"}
     errors: list[str] = []
@@ -1170,6 +1230,9 @@ class DeterministicValidatorExecutor:
 
                 local_errors.extend(_audit_specific_files_ast(files_to_check, ws_dir))
                 local_errors.extend(_check_typescript_consistency(ws_dir))
+
+                if "qa_validator" in key.node_id or "final_validator" in key.node_id:
+                    local_errors.extend(_check_frontend_build(ws_dir))
 
                 if (
                     "qa_validator" in key.node_id

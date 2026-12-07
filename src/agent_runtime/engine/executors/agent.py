@@ -19,6 +19,7 @@ from agent_runtime.engine.executors.base import NodeExecutionError
 from agent_runtime.harness.contracts import ApprovalRequiredError, HarnessConfig
 from agent_runtime.harness.loop import AgentHarness
 from agent_runtime.harness.output_guard import extract_expected_files_from_prompt
+from agent_runtime.harness.hooks import matching_task_hook_instructions, render_task_hook_context
 from agent_runtime.harness.reports import sync_project_status_checklist, write_node_execution_report
 from agent_runtime.harness.tools import ToolDescriptor, ToolExecutor
 from agent_runtime.llm.adapter import LLMAdapter
@@ -43,6 +44,23 @@ PROVIDER_DEFAULT_URLS: dict[str, str] = {
     "mistral": "https://api.mistral.ai/v1",
     "cerebras": "https://api.cerebras.ai/v1",
 }
+
+
+def _unsuccessful_agent_result_reason(result: Any) -> str | None:
+    """Do not mark an agent node green when its structured result says it failed."""
+    if not isinstance(result, Mapping):
+        return None
+    status = str(result.get("status") or "").strip().casefold()
+    verdict = str(result.get("verdict") or "").strip().casefold()
+    valid = result.get("valid")
+    if status not in {"failed", "error"} and verdict not in {"fail", "failed"} and valid is not False:
+        return None
+    details = "; ".join(
+        f"{key}={str(result[key])[:500]!r}"
+        for key in ("status", "verdict", "valid", "summary", "feedback")
+        if key in result
+    )
+    return f"Agent returned an unsuccessful structured result: {details or 'status indicates failure'}"
 
 
 def _render_mcp_tools_guide(
@@ -295,6 +313,14 @@ class AgentExecutor:
         mcp_guide_block = _render_mcp_tools_guide(agent.allowed_tools, manager)
         if mcp_guide_block:
             sys_sections.append(mcp_guide_block)
+        if any(str(tool.tool) == "web" for tool in agent.allowed_tools):
+            sys_sections.append(
+                "BROWSER ACTION CHECKS: For an interactive search, call web__browser_act once with "
+                "action='search' and the exact query in text; do not simulate search as a plan or rely on guessed element ids. "
+                "Wait for its tool result, verify search_action.field_filled, search_action.submitted, and visible result links, "
+                "then click only a result whose returned href has the requested destination. After every click, verify the new URL/title "
+                "in the returned snapshot. If a tool result does not confirm an action, report it as not performed."
+            )
 
         if self.schema_resolver and self.node_spec.output_schema:
             try:
@@ -350,16 +376,21 @@ class AgentExecutor:
             p_instr = str(input_data.get("principal_instructions") or "").strip()
             u_fb = str(input_data.get("user_feedback") or "").strip()
             orig_hint = " ".join(raw_orig_task.splitlines())[:250]
-            task_prompt = (
-                "[SURGICAL INCREMENTAL EDIT MODE — DO NOT REWRITE FROM SCRATCH]:\n"
-                f"{p_instr}\n"
-                + (f"\n[USER FEEDBACK]:\n{u_fb}\n" if u_fb else "")
-                + "\n[STRICT RULES FOR THIS EDIT]:\n"
-                "1. Use 'fs__read' or 'fs__grep' ONLY on the specific file(s) you need to fix.\n"
-                "2. Prefer 'fs__patch' for targeted edits. If you use 'fs__write_file', preserve ALL existing working features and handlers.\n"
-                "3. NEVER overwrite unrelated existing files and NEVER leave empty stub callbacks like '() => {}'.\n\n"
-                + f"[Original Node Scope Summary]: {orig_hint}"
-            )
+            has_fs_for_edit = any(str(item.tool) == "fs" for item in agent.allowed_tools)
+            if has_fs_for_edit:
+                task_prompt = (
+                    "[INCREMENTAL EDIT — preserve unrelated working files]:\n"
+                    f"{p_instr}\n"
+                    + (f"\n[USER FEEDBACK]:\n{u_fb}\n" if u_fb else "")
+                    + "\nUse only available tools. Make focused edits and preserve unrelated working behavior.\n\n"
+                    + f"[Original Node Scope Summary]: {orig_hint}"
+                )
+            else:
+                task_prompt = (
+                    f"[REVIEW / CONTINUATION INSTRUCTIONS]:\n{p_instr}\n"
+                    + (f"\n[USER FEEDBACK]:\n{u_fb}\n" if u_fb else "")
+                    + f"\n[Original Node Scope Summary]: {orig_hint}"
+                )
         elif key.iteration > 1 and isinstance(input_data, Mapping) and input_data.get("feedback"):
             fb_text = str(input_data["feedback"]).strip()
             task_prompt = (
@@ -372,7 +403,22 @@ class AgentExecutor:
         else:
             task_prompt = raw_orig_task
 
-        if ws_dir is not None and not (ws_dir / ".agent_memory" / "CODE_NOTES.md").is_file():
+        task_input_hint = ""
+        if isinstance(input_data, Mapping):
+            task_input_hint = str(input_data.get("initial_task") or input_data.get("task") or input_data.get("prompt") or "")
+        hook_context = render_task_hook_context(
+            matching_task_hook_instructions(ws_dir, f"{task_input_hint}\n{raw_orig_task}\n{task_prompt}")
+        )
+        if hook_context:
+            task_prompt = f"{hook_context}\n\n{task_prompt}"
+
+        knowledge_mode = str(agent.knowledge.mode)
+        has_workspace_tools = any(str(item.tool) == "fs" for item in agent.allowed_tools)
+        include_workspace_memory = knowledge_mode == "required" or (
+            knowledge_mode == "auto" and has_workspace_tools
+        )
+
+        if include_workspace_memory and ws_dir is not None and not (ws_dir / ".agent_memory" / "CODE_NOTES.md").is_file():
             try:
                 memory_repo.update_workspace_code_notes(ws_dir)
             except Exception:
@@ -385,14 +431,31 @@ class AgentExecutor:
                 agent_profile=agent.profile,
                 workspace_dir=ws_dir,
                 runtime_home=runtime_home,
+                include_shared=include_workspace_memory,
             )
-            eps = memory_repo.list_episodes(conn, workspace=ws_dir, limit=3) if ws_dir is not None else []
+            eps = (
+                memory_repo.list_episodes(conn, workspace=ws_dir, limit=50)
+                if include_workspace_memory and ws_dir is not None
+                else []
+            )
             return sk_texts, eps
 
         resolved_skills, past_episodes = await self.storage.read(_load_memory_and_skills)
+        # Failed runs often contain stale blockers that contradict the current
+        # upstream node results. Keep them in the memory UI, but do not inject
+        # them as evidence into a fresh agent turn by default.
+        past_episodes = [ep for ep in past_episodes if ep.outcome_status == "succeeded"]
+        past_episodes = memory_repo.select_relevant_episodes(
+            past_episodes,
+            f"{task_input_hint}\n{raw_orig_task}",
+            limit=3,
+        )
         cached_evidence = (
-            memory_repo.build_cached_context_evidence(past_episodes, workspace_dir=ws_dir)
-            if (past_episodes or ws_dir is not None)
+            memory_repo.build_cached_context_evidence(
+                past_episodes,
+                workspace_dir=ws_dir if include_workspace_memory else None,
+            )
+            if (past_episodes or (include_workspace_memory and ws_dir is not None))
             else ()
         )
 
@@ -446,18 +509,14 @@ class AgentExecutor:
             if len(candidates) > 1:
                 effective_adapter = FallbackLLMAdapter(candidates)
 
-        effective_token_budget = max(
-            int(node_cfg.max_total_tokens),
-            int(llm_profile.context_window) * max(4, int(node_cfg.max_iterations)),
-            500_000,
-        )
+        effective_token_budget = int(node_cfg.max_total_tokens)
 
         harness_cfg = HarnessConfig(
             max_steps=max(int(node_cfg.max_iterations), 6) if allow_spawn else int(node_cfg.max_iterations),
             max_tool_calls=int(node_cfg.max_tool_calls),
             max_total_tokens=effective_token_budget,
             max_observation_bytes=int(node_cfg.max_observation_bytes),
-            tool_timeout_seconds=max(float(node_cfg.tool_timeout_seconds), 120.0),
+            tool_timeout_seconds=float(node_cfg.tool_timeout_seconds),
             enforce_approval=True,
             approval_mode=node_cfg.approval_mode,
             allow_ask_human=bool(node_cfg.allow_ask_human),
@@ -505,6 +564,25 @@ class AgentExecutor:
                 evidence=cached_evidence,
                 agent_profile=agent.profile,
             )
+            failure_reason = _unsuccessful_agent_result_reason(result)
+            if failure_reason:
+                raise NodeExecutionError(
+                    StructuredError.create(
+                        code=ErrorCode.tool_failed,
+                        message=failure_reason[:500],
+                        details={"agent_result": {
+                            key: (
+                                [str(item)[:300] for item in value[:5]]
+                                if key == "errors" and isinstance(value, list)
+                                else str(value)[:1000]
+                                if isinstance(value, str)
+                                else value
+                            )
+                            for key in ("status", "verdict", "valid", "summary", "feedback", "errors")
+                            if (value := result.get(key)) is not None
+                        }},
+                    )
+                )
         except ApprovalRequiredError:
             raise
         except Exception as exec_exc:

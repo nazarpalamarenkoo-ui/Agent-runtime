@@ -53,6 +53,7 @@ from agent_runtime.harness.output_guard import (
     build_default_subagents_from_proposal,
     build_pseudo_json_spawn_args,
     check_files_written_to_disk,
+    extract_expected_files_from_prompt,
     synthesize_fallback_completion,
 )
 from agent_runtime.harness.policy import DefaultPolicyV0, ToolPolicy
@@ -183,8 +184,10 @@ class AgentHarness:
         action_ledger: list[str] = []
         seen_call_signatures: dict[str, int] = {}
         used_call_ids: set[str] = set()
-        guards = HarnessGuards()
+        mutation_recovery_mode = False
+        guards = HarnessGuards(expected_paths=extract_expected_files_from_prompt(user_prompt))
         guards.seed_evidence(evidence)
+        guards.seed_missing_expected_paths(self.workspace_dir)
         approved_resolutions: dict[str, dict[str, Any]] = {}
         resumed_checkpoint: dict[str, Any] | None = None
 
@@ -251,8 +254,27 @@ class AgentHarness:
                     if can_call_tools
                     else ()
                 )
+                if mutation_recovery_mode:
+                    active_step_tools = tuple(
+                        tool_def
+                        for tool_def in active_step_tools
+                        if (
+                            (tool_desc := reverse_tool_lookup.get(tool_def.name)) is not None
+                            and (
+                                tool_desc.operation in ("write_file", "patch", "edit_lines")
+                                or tool_desc.operation in ("run_check", "run_command")
+                            )
+                        )
+                    )
 
                 effective_user_prompt = user_prompt
+                if mutation_recovery_mode:
+                    effective_user_prompt += (
+                        "\n\n[HARNESS RECOVERY — ONE MUTATION STEP]: A repeated read was blocked because this file has already been inspected. "
+                        "Do not call read, read_range, read_outline, grep, or list_dir. Use the file content already present in the conversation. "
+                        "Create or edit the assigned file now with the available write/patch tool, then run a relevant check if needed. "
+                        "If the available context is insufficient, return valid JSON with a concise, specific blocker; do not claim the file is complete."
+                    )
                 if is_final_step:
                     effective_user_prompt += (
                         "\n\n[FINAL STEP: All tool operations are now complete. You must NOT call any tools. "
@@ -261,8 +283,11 @@ class AgentHarness:
 
                 state_summary = format_node_state_summary(action_ledger) if self.config.include_action_ledger else None
                 nudge = guards.build_read_only_nudge()
-                if nudge:
-                    state_summary = f"{state_summary} | {nudge}" if state_summary else nudge
+                missing_nudge = guards.build_missing_file_nudge()
+                nudges = [item for item in (nudge, missing_nudge) if item]
+                if nudges:
+                    nudge_text = " | ".join(nudges)
+                    state_summary = f"{state_summary} | {nudge_text}" if state_summary else nudge_text
                 try:
                     compiled = compile_context(
                         budget_config=budget_cfg,
@@ -355,9 +380,10 @@ class AgentHarness:
                     )
                     raise
                 except LLMError as err:
-                    await self._record_llm_failed(key, attempt, err.code, err.message, step)
+                    await self._record_llm_failed(key, attempt, err.code, err.message, step, err.details)
                     details = {"retry_after": err.retry_after} if err.retry_after is not None else None
-                    raise NodeExecutionError(StructuredError.create(code=err.code, message=err.message, details=details)) from err
+                    merged_details = {**(err.details or {}), **(details or {})} or None
+                    raise NodeExecutionError(StructuredError.create(code=err.code, message=err.message, details=merged_details)) from err
                 except TimeoutError as err:
                     await self._record_llm_failed(key, attempt, ErrorCode.llm_timeout, str(err), step)
                     raise NodeExecutionError(StructuredError.create(code=ErrorCode.llm_timeout, message=f"LLM timeout: {err}")) from err
@@ -578,6 +604,15 @@ class AgentHarness:
                             )
                         )
                     turns.append(Turn(step=step, assistant_message=assistant_msg, reactions=tuple(turn_reactions)))
+                    if guards.consecutive_read_only_steps >= guards.read_only_stop_threshold:
+                        raise NodeExecutionError(StructuredError.create(
+                            code=ErrorCode.tool_failed,
+                            message=(
+                                f"Agent stopped after {guards.consecutive_read_only_steps} consecutive steps without a file change or verification. "
+                                "The task is making no progress. Create or edit the remaining deliverables, run a relevant check, "
+                                "or report the specific blocker."
+                            ),
+                        ))
                     continue
 
                 step_had_progress = False
@@ -648,8 +683,60 @@ class AgentHarness:
                             raise NodeExecutionError(StructuredError.create(code=ErrorCode.policy_denied, message=f"Node stopped: exceeded maximum allowed policy denials ({self.config.max_policy_denials})"))
                         continue
 
+                    recovery_msg = guards.check_missing_file_recovery(
+                        desc.tool,
+                        desc.operation,
+                        effective_args,
+                    )
+                    if recovery_msg is not None:
+                        blocked_sig = compute_tool_call_signature(desc.tool, desc.operation, effective_args)
+                        if guards.register_blocked_call(blocked_sig):
+                            target = str(effective_args.get("path") or "")
+                            raise NodeExecutionError(StructuredError.create(
+                                code=ErrorCode.tool_failed,
+                                message=(
+                                    f"Agent stopped after repeating a harness-blocked action for '{target}'. "
+                                    "The missing deliverable recovery did not make progress; create the required file with fs__write_file."
+                                ),
+                            ))
+                        turn_reactions.append(
+                            TurnReaction(
+                                call_id=tc.id,
+                                kind=ReactionKind.tool_result,
+                                tool_name=desc.tool,
+                                content=recovery_msg,
+                                is_error=True,
+                            )
+                        )
+                        continue
+
                     call_sig = compute_tool_call_signature(desc.tool, desc.operation, effective_args)
                     if self.config.detect_repetitions and call_sig in seen_call_signatures:
+                        is_repeated_read = desc.tool == "fs" and desc.operation in ("read", "read_range", "read_outline")
+                        if is_repeated_read:
+                            target = str(effective_args.get("path") or "")
+                            mutation_recovery_mode = True
+                            turn_reactions.append(TurnReaction(
+                                call_id=tc.id,
+                                kind=ReactionKind.tool_result,
+                                tool_name=desc.tool,
+                                content=(
+                                    f"[Read Loop Recovery]: Repeated read of '{target}' was skipped because its content is already available. "
+                                    "The next step is restricted to file creation/edits and checks. Use the content already returned."
+                                ),
+                                is_error=True,
+                            ))
+                            continue
+                        if call_sig in guards.blocked_call_signatures:
+                            target = str(effective_args.get("path") or "")
+                            raise NodeExecutionError(StructuredError.create(
+                                code=ErrorCode.tool_failed,
+                                message=(
+                                    f"Agent stopped after repeating the same read or harness-blocked action for '{target}'. "
+                                    "Use the information already returned to make a targeted edit, choose a different action, "
+                                    "or report the concrete blocker."
+                                ),
+                            ))
                         prev_step = seen_call_signatures[call_sig]
                         dup_msg = (
                             f"[System Repetition Guard]: You already called '{desc.tool}.{desc.operation}' "
@@ -661,6 +748,14 @@ class AgentHarness:
 
                     read_guard_msg = guards.check_read_guard(desc.tool, desc.operation, effective_args)
                     if read_guard_msg is not None:
+                        if guards.register_blocked_call(call_sig):
+                            target = str(effective_args.get("path") or "")
+                            mutation_recovery_mode = True
+                            read_guard_msg = (
+                                f"[Read Loop Recovery]: Repeated read of '{target}' was blocked. "
+                                "The next step is restricted to file creation/edits and checks. Use the content already returned; "
+                                "create the assigned file or make a targeted edit now."
+                            )
                         turn_reactions.append(TurnReaction(call_id=tc.id, kind=ReactionKind.tool_result, tool_name=desc.tool, content=read_guard_msg, is_error=True))
                         continue
 
@@ -853,6 +948,15 @@ class AgentHarness:
 
                     rbw_msg = guards.check_read_before_write_guard(desc.tool, desc.operation, effective_args, self.workspace_dir)
                     if rbw_msg is not None:
+                        if guards.register_blocked_call(call_sig):
+                            target = str(effective_args.get("path") or "")
+                            raise NodeExecutionError(StructuredError.create(
+                                code=ErrorCode.tool_failed,
+                                message=(
+                                    f"Agent stopped after repeating a write blocked by the read-before-write guard for '{target}'. "
+                                    "Read the target once, then use a targeted patch, or report why it cannot be edited."
+                                ),
+                            ))
                         turn_reactions.append(
                             TurnReaction(
                                 call_id=tc.id,
@@ -899,6 +1003,8 @@ class AgentHarness:
                             is_check=is_check_cmd,
                         ):
                             step_had_progress = True
+                        if is_mutation_op:
+                            mutation_recovery_mode = False
                         raw_data_str = obs.data if isinstance(obs.data, str) else json.dumps(obs.data, ensure_ascii=False)
                         if "Generation hit token limit" in raw_data_str:
                             action_ledger.append(f"Step {step}: {desc.tool}.{desc.operation}{target_hint} -> incomplete_truncated")
@@ -931,6 +1037,15 @@ class AgentHarness:
 
                 guards.end_step(step_had_progress=step_had_progress)
                 turns.append(Turn(step=step, assistant_message=assistant_msg, reactions=tuple(turn_reactions)))
+                if guards.consecutive_read_only_steps >= guards.read_only_stop_threshold:
+                    raise NodeExecutionError(StructuredError.create(
+                        code=ErrorCode.tool_failed,
+                        message=(
+                            f"Agent stopped after {guards.consecutive_read_only_steps} consecutive steps without a file change or verification. "
+                            "The task is making no progress. Create or edit the remaining deliverables, run a relevant check, "
+                            "or report the specific blocker."
+                        ),
+                    ))
                 await save_step_checkpoint(
                     storage=self.storage,
                     key=key,
@@ -1093,7 +1208,15 @@ class AgentHarness:
         await clear_step_checkpoint(self.storage, key)
         raise NodeExecutionError(StructuredError.create(code=ErrorCode.max_iterations_exceeded, message=f"Agent exceeded maximum allowed steps ({self.config.max_steps})"))
 
-    async def _record_llm_failed(self, key: NodeKey, attempt: int, code: ErrorCode, message: str, step: int) -> None:
+    async def _record_llm_failed(
+        self,
+        key: NodeKey,
+        attempt: int,
+        code: ErrorCode,
+        message: str,
+        step: int,
+        details: Mapping[str, Any] | None = None,
+    ) -> None:
         now = self.storage.clock.now()
         safe_msg = str(redact_sensitive_text(message))
 
@@ -1107,7 +1230,7 @@ class AgentHarness:
                     iteration=key.iteration,
                     attempt=attempt,
                     error_code=code,
-                    data=redact_json_data({"error": safe_msg, "step": step}),
+                    data=redact_json_data({"error": safe_msg, "step": step, **(details or {})}),
                 ),
                 now,
             )
