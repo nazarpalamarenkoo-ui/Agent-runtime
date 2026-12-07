@@ -2,7 +2,9 @@
 
 ## 1. Overview
 
-`agent-runtime` is a local-first, cross-platform (Windows and Linux/POSIX) multi-agent execution engine and visual workbench. It combines a deterministic DAG workflow runner (branching, parallel execution, bounded fix loops, HITL gates) with a ReAct coding agent harness, isolated MCP tool subprocesses, and a bundled React Web UI shipped inside a single Python wheel.
+`agent-runtime` is a local-first, cross-platform (Windows and Linux/POSIX) **extensible agent-workflow sandbox** and visual workbench. Users can compose graphs, customize agent prompts and tool access, register MCP integrations, and extend the runtime for their own use cases. It combines a deterministic DAG workflow runner (branching, parallel execution, bounded fix loops, HITL gates) with a ReAct coding agent harness, isolated MCP tool subprocesses, and a bundled React Web UI shipped inside a single Python wheel.
+
+The current runtime uses SQLite WAL for local persistence. Workflow authors can generate applications with a user-selected stack, but runtime persistence is not yet a drop-in configurable SQLite/PostgreSQL/Redis backend; adding another runtime backend requires implementing and wiring its adapter.
 
 ```mermaid
 flowchart TB
@@ -40,7 +42,7 @@ flowchart TB
     end
 
     subgraph Data["Persistence & Workspace"]
-        DB["SQLite WAL Single-Writer<br/>(Schema v5: runs, nodes, events, checkpoints, projects, chats, memory)"]
+        DB["SQLite WAL Single-Writer<br/>(Schema v7: runs, nodes, events, checkpoints, projects, chats, memory)"]
         WS["Workspace Path Jail<br/>(GetFinalPathNameByHandleW / O_NOFOLLOW + /proc/self/fd)"]
         KEY["KeyringSecretStore<br/>(OS Keyring + Headless Env Fallback)"]
     end
@@ -108,15 +110,17 @@ flowchart TB
 
 ### 2.7 MCP Tool Mesh & Built-in Servers (`mcp/`, `tools/`)
 - **`mcp/`**: Isolated per-run stdio MCP subprocess sessions (`manager.py`, `session.py`), SHA-256 executable pinning (`recipes.py`), and OS process-tree cleanup (`job_object.py`).
-- **`tools/`**: Built-in MCP servers — `file_mcp_server.py` (`fs`), `shell_mcp_server.py` (`shell`: `host_restricted` default + opt-in `docker`/`wsl`), `web_mcp_server.py` (`web`: SSRF-protected fetch/search + opt-in Playwright), `http_mcp_server.py`, and `telegram_mcp_server.py`.
+- **`tools/`**: Built-in MCP servers — `file_mcp_server.py` (`fs`, including bounded structured document extraction through `read_document` and page-aware PDF search), `shell_mcp_server.py` (`shell`: `host_restricted` default + opt-in `docker`/`wsl`), `web_mcp_server.py` (`web`: SSRF-protected fetch/search + opt-in Playwright), `http_mcp_server.py`, and `telegram_mcp_server.py`.
 
 ### 2.8 Storage, State Machine & Crash Recovery (`storage/`, `state_machine/`, `recovery/`)
-- **SQLite WAL single-writer actor** (`storage/writer.py`, `connection.py`, `migrations.py`) with 5 schema migrations:
+- **SQLite WAL single-writer actor** (`storage/writer.py`, `connection.py`, `migrations.py`) with 7 schema migrations:
   - `0001_initial.sql`: `spec_snapshots`, `runs`, `node_executions`, `edge_traversals`, `events`, `payloads`, `tool_calls`, `artifacts`, `clients`
   - `0002_memory_and_skills.sql`: `project_episodes`, `learned_skills`
   - `0003_media_artifacts.sql`: media artifact columns
   - `0004_harness_checkpoints.sql`: `harness_checkpoints`
   - `0005_projects_and_chats.sql`: `projects`, `workflows`, `chat_threads`, `chat_messages`
+  - `0006_profile_scoped_skills.sql`: profile-aware skill identity
+  - `0007_episode_outcomes.sql`: succeeded/failed episode outcomes
 - **`state_machine/` & `recovery/`**: Explicit transition tables (`tables.py`) and startup reconciliation (`scan.py`, `reconcile.py`, `reevaluate.py`) that marks interrupted mutations `indeterminate` / `waiting_for_approval`.
 
 ### 2.9 Security, Packaging & Utilities (`security/`, `common/`, `packaging/`, `platform/`)
